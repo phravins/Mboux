@@ -1,0 +1,637 @@
+/* ================= Top bar (iCloud-style: logo + "Mboux Mail", +, apps, account) ================= */
+.mail-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: #ffffff;
+}
+.mail-shell[data-theme='dark'] {
+  background: #1e1e1e;
+}
+.mail-shell > .mail-root {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+.icl-appbar {
+  flex: none;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px 0 16px;
+  background: #f5f5f7;
+  border-bottom: 1px solid #0000001a;
+  color: #1d1d1f;
+  z-index: 5;
+}
+.mail-shell[data-theme='dark'] .icl-appbar {
+  background: #2c2c2e;
+  border-bottom-color: #ffffff12;
+  color: #ffffff;
+}
+.iab-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.iab-brand svg {
+  margin-right: 2px;
+  border-radius: 5px;
+}
+.iab-app {
+  color: #2f86f6;
+  font-weight: 500;
+}
+.mail-shell[data-theme='dark'] .iab-app {
+  color: #4a9bff;
+}
+.iab-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.iab-btn {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+.iab-btn:hover {
+  background: #0000000f;
+}
+.mail-shell[data-theme='dark'] .iab-btn:hover {
+  background: #ffffff14;
+}
+.iab-avatar {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  transition: box-shadow 0.15s;
+}
+.iab-avatar:hover {
+  box-shadow: 0 0 0 3px #7676803d;
+}
+
+/* ================= Settings window (two panes, like iCloud Mail) ================= */
+.icl-settings {
+  --is-nav: #f5f5f7;
+  display: grid;
+  grid-template-columns: 250px minmax(0, 1fr);
+  width: min(810px, calc(100vw - 32px));
+  height: min(590px, calc(100dvh - 40px));
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--m-bg);
+  color: var(--m-label);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.35), 0 0 0 0.5px var(--m-sep-strong);
+  animation: sheet-in 0.3s cubic-bezier(0.2, 0.9, 0.3, 1.05) both;
+}
+.mail-root[data-theme='dark'] .icl-settings {
+  --is-nav: #252527;
+  background: #1f1f1f;
+}
+.modal-layer.closing .icl-settings {
+  animation: sheet-out 0.2s ease both;
+}
+.is-nav {
+  background: var(--is-nav);
+  border-right: 1px solid var(--m-sep);
+  padding: 14px 10px;
+  overflow-y: auto;
+}
+.is-close {
+  width: 34px;
+  height: 34px;
+  margin: 0 0 10px 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--m-label) !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.is-close:hover {
+  background: var(--m-hover);
+}
+.is-nav ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.is-nav li button {
+  width: 100%;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 15px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s;
+}
+.is-nav li button:hover {
+  background: var(--m-hover);
+}
+.is-nav li button.on {
+  background: var(--m-sidebar-sel);
+}
+.is-icon {
+  display: flex;
+  color: var(--m-blue);
+}
+.is-content {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 22px 20px 16px;
+  animation: fade-in 0.18s ease;
+}
+.is-content h2 {
+  margin: 0 0 18px;
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.is-body {
+  flex: 1;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.is-label {
+  display: block;
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 700;
+}
+.is-label.spaced {
+  margin-top: 26px;
+}
+.is-field {
+  width: 100%;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 6px 0 11px;
+  border: 1px solid var(--m-sep-strong);
+  border-radius: 8px;
+  background: transparent;
+  font-size: 14px;
+  text-align: left;
+}
+.is-field.add {
+  color: var(--m-blue) !important;
+  cursor: pointer;
+}
+.is-field.add:disabled {
+  color: var(--m-label-3) !important;
+  cursor: default;
+}
+.is-field.input:focus-within {
+  border-color: var(--m-blue);
+}
+.is-field input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--m-label);
+  font: inherit;
+}
+.is-domain {
+  color: var(--m-label-2);
+  white-space: nowrap;
+}
+.is-more {
+  width: 30px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--m-label-2) !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.is-more:hover {
+  background: var(--m-hover);
+}
+.is-aliases {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  border: 1px solid var(--m-sep-strong);
+  border-radius: 8px;
+}
+.is-aliases li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 11px;
+  font-size: 14px;
+}
+.is-aliases li + li {
+  border-top: 1px solid var(--m-sep);
+}
+.is-aliases li.off .is-alias-addr {
+  opacity: 0.5;
+}
+.is-alias-addr {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.is-alias-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.is-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.is-err {
+  color: var(--m-red);
+  font-size: 12.5px;
+}
+.is-note {
+  margin: 10px 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--m-label-2);
+}
+.is-note.ok {
+  color: var(--m-green);
+}
+.is-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--m-blue) !important;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: none;
+}
+.is-link:hover {
+  text-decoration: underline;
+}
+.is-link.danger {
+  color: var(--m-red) !important;
+}
+.is-foot {
+  flex: none;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--m-sep-strong);
+  font-size: 12.5px;
+  color: var(--m-label-2);
+}
+.is-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--m-sep);
+  font-size: 14px;
+}
+.is-row.toggle {
+  cursor: pointer;
+}
+.is-row-label {
+  font-weight: 500;
+}
+.is-hint {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--m-label-2);
+}
+.is-row select,
+.icl-settings textarea {
+  font: inherit;
+  font-size: 14px;
+  color: var(--m-label);
+  background: var(--m-field);
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+.mail-root[data-theme='dark'] .is-row select,
+.mail-root[data-theme='dark'] .icl-settings textarea {
+  background: #2c2c2e;
+}
+.icl-settings textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 10px 12px;
+  outline: none;
+}
+.icl-settings textarea:focus {
+  box-shadow: 0 0 0 2px var(--m-blue);
+}
+.is-block {
+  padding: 14px 0 6px;
+}
+.is-block.off {
+  opacity: 0.5;
+}
+.is-btn {
+  height: 32px;
+  margin: 6px 0;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--m-field);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.is-btn.primary {
+  background: var(--m-blue-strong);
+  color: #fff !important;
+}
+.is-btn:disabled {
+  opacity: 0.5;
+}
+.is-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.is-list li {
+  display: flex;
+  justify-content: space-between;
+  padding: 6px 0;
+  font-size: 13.5px;
+}
+.is-cats {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+.is-cats li {
+  display: flex;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--m-sep);
+}
+.is-cats i {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin-top: 5px;
+  border-radius: 50%;
+}
+.is-cats strong {
+  display: block;
+  font-size: 14px;
+}
+.is-cats span {
+  font-size: 12.5px;
+  color: var(--m-label-2);
+}
+.is-body .rule-list,
+.is-body .rule-line {
+  margin-top: 4px;
+}
+
+/* ================= Category tabs above the Inbox ================= */
+.cat-tabs {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  padding: 0 16px 10px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.cat-tab {
+  flex: none;
+  height: 28px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--m-field);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+.mail-root[data-theme='dark'] .cat-tab {
+  background: #2c2c2e;
+}
+.cat-tab.on {
+  background: var(--m-blue-strong) !important;
+  color: #fff !important;
+}
+
+/* ================= Summary, smart replies, delivery status ================= */
+.ai-summary {
+  margin: 0 0 16px;
+  padding: 10px 14px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--m-blue) 9%, transparent);
+  max-width: 760px;
+}
+.ai-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--m-blue);
+}
+.ai-summary p {
+  margin: 4px 0 0;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.smart-replies {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 26px;
+}
+.smart-replies button {
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid color-mix(in srgb, var(--m-blue) 45%, transparent);
+  border-radius: 16px;
+  background: transparent;
+  color: var(--m-blue) !important;
+  font-size: 13.5px;
+  cursor: pointer;
+  transition: background-color 0.15s, transform 0.1s;
+}
+.smart-replies button:hover {
+  background: color-mix(in srgb, var(--m-blue) 10%, transparent);
+}
+.smart-replies button:active {
+  transform: scale(0.97);
+}
+.ih-delivery {
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: var(--m-green);
+}
+.ih-delivery.bad {
+  color: var(--m-orange);
+}
+
+/* ================= Phone ================= */
+@media (max-width: 759px) {
+  .icl-settings {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+    height: calc(100dvh - 24px);
+  }
+  .is-nav {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--m-sep);
+    overflow-x: auto;
+  }
+  .is-close {
+    margin: 0;
+    flex: none;
+  }
+  .is-nav ul {
+    display: flex;
+    gap: 4px;
+  }
+  .is-nav li button {
+    white-space: nowrap;
+    font-size: 13.5px;
+  }
+  .iab-brand {
+    font-size: 17px;
+  }
+}
+
+
+/* ---------- Designed (HTML) email: the full width of the reading area, like a web page ---------- */
+.html-page {
+  margin: 4px -28px 0;
+  background: #ffffff;
+}
+.html-frame {
+  display: block;
+  width: 100%;
+  min-height: 60px;
+  border: 0;
+  background: #ffffff;
+  color-scheme: light;
+}
+.mail-root.phone .html-page {
+  margin: 4px -16px 0;
+}
+.raw-headers {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  max-height: 260px;
+  overflow: auto;
+  border-radius: 10px;
+  background: var(--m-fill, rgba(120, 120, 128, 0.12));
+  color: var(--m-label-2, inherit);
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.remind-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: var(--m-label-2, #8e8e93);
+}
+.remind-note .link-btn {
+  margin-left: 4px;
+}
+
+/* The message actions button at the bottom right of the message */
+.msg-fab-row {
+  position: sticky;
+  bottom: 12px;
+  display: flex;
+  justify-content: flex-end;
+  padding: 10px 14px 12px;
+  pointer-events: none;
+}
+.msg-fab {
+  pointer-events: auto;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(10, 132, 255, 0.2);
+  color: #0a84ff;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+.msg-fab:hover {
+  background: rgba(10, 132, 255, 0.32);
+}
+.msg-fab:active {
+  transform: scale(0.94);
+}
+
+@media print {
+  .icl-appbar,
+  .col-sidebar,
+  .col-list,
+  .icl-readbar,
+  .msg-fab-row,
+  .smart-replies,
+  .toasts {
+    display: none !important;
+  }
+  .mail-shell,
+  .mail-root,
+  .col-reader,
+  .reader-pane,
+  .reader-scroll {
+    height: auto !important;
+    overflow: visible !important;
+  }
+}

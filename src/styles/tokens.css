@@ -1,0 +1,165 @@
+:root {
+  /* Exact values measured from the original */
+  --font-text: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', sans-serif;
+  --font-display: 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', sans-serif;
+
+  --label: #000000e0;
+  --label-secondary: #0000008f;
+  --label-white: #ffffff;
+  --link: #0071e3;
+  --chevron: #8e8e93;
+
+  --bg: #ffffff;
+  --fill-pressed: #78788029;
+  --toolbar-bg: #fbfbfd80;
+  --button-dark: #000000;
+  --footer-bg: #f2f2f7;
+
+  --radius-tile: 11px;
+  --radius-menu-button: 8px;
+  --radius-pill: 22px;
+
+  --tile-shadow: rgba(0, 0, 0, 0.16) 17px 20px 40px 0px;
+
+  --space-tile: 40px;
+  --space-gap: 50px;
+  --space-wide-gap: 115px;
+
+  --content-wide: 1035px;
+  --content-faq: 1005px;
+  --content-text: 500px;
+
+  /* Mail app palette (light) */
+  --m-bg: #ffffff;
+  --m-sidebar: #f5f5f7;
+  --m-sep: #0000001a;
+  --m-sep-strong: #00000026;
+  --m-label: #000000e0;
+  --m-label-2: #0000008f;
+  --m-label-3: #00000052;
+  --m-blue: #0071e3;
+  --m-blue-strong: #007aff;
+  --m-hover: #0000000a;
+  --m-sidebar-sel: #0000001a;
+  --m-row-sel: #007aff;
+  --m-row-sel-dim: #dcdce0;
+  --m-orange: #ff9500;
+  --m-red: #ff3b30;
+  --m-green: #34c759;
+  --m-yellow: #ffcc00;
+  --m-purple: #af52de;
+  --m-gray: #8e8e93;
+  --m-field: #7676801f;
+  --m-popover: #ffffff;
+  --m-popover-shadow: 0 10px 40px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(0, 0, 0, 0.12);
+  --m-backdrop: rgba(0, 0, 0, 0.3);
+}
+
+[data-theme='dark'] {
+  --m-bg: #1c1c1e;
+  --m-sidebar: #232325;
+  --m-sep: #ffffff1f;
+  --m-sep-strong: #ffffff2e;
+  --m-label: #ffffffeb;
+  --m-label-2: #ebebf599;
+  --m-label-3: #ebebf54d;
+  --m-blue: #0a84ff;
+  --m-blue-strong: #0a84ff;
+  --m-hover: #ffffff0f;
+  --m-sidebar-sel: #ffffff1f;
+  --m-row-sel: #0a84ff;
+  --m-row-sel-dim: #3a3a3c;
+  --m-field: #7676803d;
+  --m-popover: #2c2c2e;
+  --m-popover-shadow: 0 10px 40px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+  --m-backdrop: rgba(0, 0, 0, 0.5);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-text);
+  font-size: 17px;
+  line-height: 1.47059;
+  font-weight: 400;
+  letter-spacing: -0.022em;
+  color: var(--label);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
+}
+
+button {
+  font-family: inherit;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Mboux logo shine and glitter */
+.mbx-logo {
+  overflow: visible;
+}
+.mbx-sheen {
+  animation: mbx-sheen 3.6s cubic-bezier(0.45, 0, 0.25, 1) infinite;
+}
+@keyframes mbx-sheen {
+  0% {
+    transform: rotate(20deg) translateX(-10px);
+  }
+  55%,
+  100% {
+    transform: rotate(20deg) translateX(185px);
+  }
+}
+.mbx-spark,
+.mbx-glitter {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: mbx-twinkle 2.8s ease-in-out infinite;
+}
+.mbx-glitter {
+  animation-duration: 2.2s;
+}
+@keyframes mbx-twinkle {
+  0%,
+  100% {
+    opacity: 0.15;
+    transform: scale(0.35) rotate(0deg);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1) rotate(45deg);
+  }
+}
+.mbx-logo.still .mbx-sheen,
+.mbx-logo.still .mbx-spark,
+.mbx-logo.still .mbx-glitter {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
+}

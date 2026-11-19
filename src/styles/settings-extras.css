@@ -1,0 +1,119 @@
+/* ================= Rules, blocked senders, forwarding ================= */
+.settings-tabs {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.settings-tabs button {
+  flex: 1 0 auto;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+.rule-list {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+}
+.rule-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--m-sep);
+  font-size: 13.5px;
+  animation: fade-in 0.2s ease;
+}
+.rule-empty {
+  color: var(--m-label-2);
+}
+.rule-n {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--m-field);
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.rule-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rule-del {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--m-field);
+  color: var(--m-label-2) !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.rule-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--m-sidebar);
+  animation: fade-in 0.2s ease;
+}
+.rule-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  margin-top: 4px;
+}
+.rule-line input,
+.rule-line select,
+.set-input {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--m-sep-strong);
+  border-radius: 8px;
+  background: var(--m-bg);
+  color: var(--m-label);
+  font: inherit;
+  font-size: 13.5px;
+  outline: none;
+}
+.rule-line input:focus,
+.rule-line select:focus,
+.set-input:focus {
+  border-color: var(--m-blue);
+}
+.btn.primary-btn {
+  background: var(--m-blue-strong);
+  color: #fff !important;
+  flex: none;
+}
+.btn.add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.set-err {
+  color: var(--m-red);
+  font-size: 12.5px;
+  margin-top: 4px;
+}
+.cmp-from-select {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  border: 0;
+  background: transparent;
+  color: var(--m-label);
+  font: inherit;
+  font-size: 14px;
+  outline: none;
+  cursor: pointer;
+}

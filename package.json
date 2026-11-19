@@ -1,0 +1,28 @@
+{
+  "name": "mboux-mail",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build && tsc -p server",
+    "build:web": "tsc --noEmit && vite build",
+    "build:server": "tsc -p server",
+    "start": "node server/dist/server/src/index.js",
+    "test:server": "node server/test/smoke.mjs"
+  },
+  "dependencies": {
+    "@fontsource/inter": "^5.0.20",
+    "nodemailer": "^6.9.16",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/nodemailer": "^6.4.17",
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "typescript": "^5.5.4",
+    "vite": "^5.4.2"
+  }
+}
