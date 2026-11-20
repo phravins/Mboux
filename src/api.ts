@@ -1,45 +1,100 @@
-/* Talks to the Mboux Node.js server when one is running; otherwise the app keeps mail in the browser. */
+/* Talks to the Mboux server, which connects to your real mailboxes over IMAP and SMTP. */
 import type { Action } from './mail/reducer';
-import type { MailState } from './mail/types';
+import type { AccountSummary, Attachment, MailState, Message, Person, Provider } from './mail/types';
 
-let available: boolean | null = null;
 export const clientId = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
-export async function serverAvailable(): Promise<boolean> {
-  if (available !== null) return available;
-  try {
-    const ctl = new AbortController();
-    const t = window.setTimeout(() => ctl.abort(), 1500);
-    const r = await fetch('/api/health', { signal: ctl.signal, cache: 'no-store' });
-    window.clearTimeout(t);
-    available = r.ok && (r.headers.get('content-type') || '').includes('json') && (await r.json()).ok === true;
-  } catch {
-    available = false;
-  }
-  return available;
+export interface Health {
+  ok: boolean;
+  oauth: { google: boolean; microsoft: boolean };
+  providers: { id: Provider; label: string; auth: 'password' | 'oauth'; domains: string[]; help?: { text: string; url: string } }[];
 }
 
-async function call<T>(method: string, url: string, token?: string, body?: unknown): Promise<T> {
-  const r = await fetch(url, {
-    method,
-    headers: {
-      ...(body ? { 'content-type': 'application/json' } : {}),
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+let health: Promise<Health | null> | null = null;
+export function serverHealth(): Promise<Health | null> {
+  health ??= (async () => {
+    try {
+      const r = await fetch('/api/health', { signal: AbortSignal.timeout(2500), cache: 'no-store' });
+      if (!r.ok || !(r.headers.get('content-type') || '').includes('json')) return null;
+      const h = (await r.json()) as Health;
+      return h.ok ? h : null;
+    } catch {
+      return null;
+    }
+  })();
+  return health;
+}
+export const serverAvailable = async () => !!(await serverHealth());
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+  ) {
+    super(message);
+  }
+}
+
+async function call<T>(method: string, url: string, token?: string, body?: unknown, keepalive = false): Promise<T> {
+  let r: Response;
+  try {
+    r = await fetch(url, {
+      method,
+      keepalive,
+      headers: {
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new ApiError("Can't reach the Mboux server. Check your connection.", 0);
+  }
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(data.error || 'Something went wrong.'), { status: r.status });
+  if (!r.ok) throw new ApiError(data.error || 'Something went wrong.', r.status);
   return data as T;
 }
 
-export const signInRemote = (email: string, password: string, name?: string, create?: boolean) =>
-  call<{ token: string; email: string; name: string }>('POST', '/api/session', undefined, { email, password, name, create });
+/* ---------- connecting a mailbox ---------- */
+export type Security = 'tls' | 'starttls' | 'none';
+export interface ServerSettings {
+  host: string;
+  port: number;
+  security: Security;
+  user: string;
+}
+export interface Discovery {
+  provider: Provider;
+  config?: { imap: ServerSettings; smtp: ServerSettings; auth: 'password' | 'oauth'; savesSentCopy: boolean };
+  source: string;
+  oauth: boolean;
+}
+export const discover = (email: string) => call<Discovery>('POST', '/api/discover', undefined, { email });
 
+export interface ConnectRequest {
+  provider: Provider;
+  email: string;
+  password: string;
+  name?: string;
+  imap?: ServerSettings;
+  smtp?: ServerSettings;
+}
+export const connectAccount = (d: ConnectRequest, token?: string) =>
+  call<{ token?: string; me?: Person; account: AccountSummary }>('POST', '/api/connect', token, d);
+
+export const redeemSignInCode = (code: string) => call<{ token: string; me: Person }>('POST', '/api/signin-code', undefined, { code });
+
+/* Google and Microsoft: off to their sign-in page; they send the browser back to /#signin=… */
+export function oauthUrl(provider: 'google' | 'microsoft', o: { hint?: string; token?: string } = {}) {
+  const q = new URLSearchParams();
+  if (o.hint) q.set('hint', o.hint);
+  if (o.token) q.set('token', o.token);
+  const s = q.toString();
+  return `/api/oauth/${provider}/start${s ? `?${s}` : ''}`;
+}
+
+/* ---------- sessions ---------- */
 export const signOutRemote = (token: string) => call('DELETE', '/api/session', token).catch(() => undefined);
-
-export const changePasswordRemote = (token: string, current: string, next: string) =>
-  call<{ ok: true }>('POST', '/api/password', token, { current, next });
 
 export interface RemoteSession {
   id: string;
@@ -52,24 +107,81 @@ export const listSessions = (token: string) => call<{ sessions: RemoteSession[] 
 export const endSessions = (token: string, id?: string) =>
   call<{ ended: number }>('DELETE', `/api/sessions${id ? `?id=${encodeURIComponent(id)}` : ''}`, token);
 
-export const loadMailbox = (token: string) => call<{ state: MailState }>('GET', '/api/mailbox', token);
+/* ---------- accounts ---------- */
+export interface AccountDetails extends AccountSummary {
+  auth: 'password' | 'oauth';
+  imap: ServerSettings;
+  smtp: ServerSettings;
+}
+export const listAccounts = (token: string) => call<{ accounts: AccountDetails[] }>('GET', '/api/accounts', token);
+export const updateAccount = (token: string, id: string, patch: { name?: string; password?: string; imap?: ServerSettings; smtp?: ServerSettings }) =>
+  call<{ account: AccountSummary }>('PATCH', `/api/accounts/${encodeURIComponent(id)}`, token, patch);
+export const reconnectAccount = (token: string, id: string) => call('POST', `/api/accounts/${encodeURIComponent(id)}/reconnect`, token, {});
+export const removeAccount = (token: string, id: string) =>
+  call<{ ok: true; signedOut: boolean }>('DELETE', `/api/accounts/${encodeURIComponent(id)}`, token);
 
+/* ---------- mail ---------- */
+export const loadMailbox = (token: string) => call<{ me: Person; state: MailState }>('GET', '/api/mailbox', token);
+
+export interface Content {
+  body: string;
+  html: string | null;
+  attachments: (Attachment & { url?: string })[];
+  references?: string[];
+}
+const contentCache = new Map<string, Promise<Content>>();
+export function loadContent(token: string, id: string): Promise<Content> {
+  let p = contentCache.get(id);
+  if (!p) {
+    p = call<Content>('GET', `/api/messages/${encodeURIComponent(id)}/content`, token);
+    p.catch(() => contentCache.delete(id));
+    contentCache.set(id, p);
+  }
+  return p;
+}
+export const sourceUrl = (token: string, id: string) => `/api/messages/${encodeURIComponent(id)}/source?token=${encodeURIComponent(token)}`;
+export const attachmentUrl = (token: string, id: string, part: string, download = false) =>
+  `/api/attachments/${encodeURIComponent(id)}/${encodeURIComponent(part)}?token=${encodeURIComponent(token)}${download ? '&download=1' : ''}`;
+
+export const loadOlder = (token: string, box: string) => call<{ added: number }>('POST', `/api/folders/${encodeURIComponent(box)}/more`, token, {});
+export const searchServer = (token: string, q: string) =>
+  call<{ items: Message[] }>('GET', `/api/search?server=1&q=${encodeURIComponent(q)}`, token);
+
+/* Files are sent as they are (not JSON), up to 25 MB each. */
+export async function uploadFile(token: string, file: File): Promise<{ id: string; name: string; size: number; mime: string }> {
+  let r: Response;
+  try {
+    r = await fetch(`/api/uploads?name=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': file.type || 'application/octet-stream' },
+      body: file,
+    });
+  } catch {
+    throw new ApiError("Couldn't upload the file. Check your connection.", 0);
+  }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new ApiError(data.error || `Couldn't attach ${file.name}.`, r.status);
+  return data;
+}
+
+/* ---------- live sync ---------- */
 /* Changes are sent in small batches, so a burst of clicks becomes one request. */
 export function createSync(token: string, onError: (status: number) => void) {
   let queue: Action[] = [];
   let timer = 0;
-  const flush = async () => {
+  const flush = async (keepalive = false) => {
+    window.clearTimeout(timer);
     timer = 0;
     const batch = queue;
     queue = [];
     if (!batch.length) return;
     try {
-      await call('POST', '/api/actions', token, { clientId, actions: batch });
+      await call('POST', '/api/actions', token, { clientId, actions: batch }, keepalive);
     } catch (e) {
-      const status = (e as { status?: number }).status ?? 0;
-      if (status !== 401 && status !== 400) queue = batch.concat(queue); // retry later
+      const status = (e as ApiError).status ?? 0;
+      if (status !== 401 && status !== 400) queue = batch.concat(queue); // try again shortly
       onError(status);
-      if (!timer) timer = window.setTimeout(flush, 3000);
+      if (!timer && queue.length) timer = window.setTimeout(flush, 3000);
     }
   };
   return {
@@ -77,16 +189,27 @@ export function createSync(token: string, onError: (status: number) => void) {
       queue.push(a);
       if (!timer) timer = window.setTimeout(flush, 120);
     },
-    subscribe(onActions: (actions: Action[]) => void) {
+    /* Sends what's waiting straight away (when the page is closing). */
+    flush: () => flush(true),
+    subscribe(handlers: { actions: (actions: Action[]) => void; notice: (text: string) => void; open?: () => void; error?: () => void }) {
       const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}&clientId=${clientId}`);
       es.addEventListener('actions', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as { from: string; actions: Action[] };
-          if (data.from !== clientId) onActions(data.actions);
+          if (data.from !== clientId) handlers.actions(data.actions);
         } catch {
           /* ignore */
         }
       });
+      es.addEventListener('notice', (ev) => {
+        try {
+          handlers.notice((JSON.parse((ev as MessageEvent).data) as { text: string }).text);
+        } catch {
+          /* ignore */
+        }
+      });
+      if (handlers.open) es.addEventListener('open', handlers.open);
+      if (handlers.error) es.addEventListener('error', handlers.error); // EventSource reconnects by itself
       return () => es.close();
     },
   };

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   IArchive,
   IFlag,
@@ -33,6 +33,7 @@ import { displayName, fileSize, fullDate, headerDate, initials } from './util';
 import { useMenu, MenuItem } from './Menu';
 import SenderAvatar, { brandColour, isVerifiedSender } from './SenderAvatar';
 import ContactCard from './ContactCard';
+import { attachmentUrl, loadContent, sourceUrl } from '../api';
 import SearchBox, { type SearchState } from './Search';
 
 export const FLAG_COLORS: { id: FlagColor; name: string; hex: string }[] = [
@@ -106,6 +107,9 @@ interface Props {
   onBlock: (email: string) => void;
   onSaveContact: (c: Contact, vip: boolean) => void;
   onRemoveContact: (email: string) => void;
+  /* Signed in with real mailboxes: message bodies are downloaded when opened. */
+  token?: string;
+  onContent?: (id: string, patch: Partial<Message>) => void;
   search?: { value: SearchState; onChange: (s: SearchState) => void; boxName: string; recent: string[]; onRecent: (r: string[]) => void };
 }
 
@@ -119,6 +123,33 @@ export default function Reader(p: Props) {
   const ids = p.selectedCount > 1 ? p.selectedIds : m ? [m.id] : [];
   const none = ids.length === 0;
   const one = !!m && p.selectedCount <= 1;
+
+  // Only a preview comes with the mailbox; fetch the whole message the first time it's opened.
+  const [loadErr, setLoadErr] = useState<{ id: string; text: string } | null>(null);
+  const [retry, setRetry] = useState(0);
+  const needsBody = !!(m && p.token && m.bodyLoaded === false);
+  const onContent = p.onContent;
+  useEffect(() => {
+    if (!needsBody || !m || !p.token) return;
+    const id = m.id;
+    let live = true;
+    setLoadErr(null);
+    loadContent(p.token, id)
+      .then((c) =>
+        onContent?.(id, {
+          body: c.body,
+          html: c.html ?? undefined,
+          attachments: c.attachments.map(({ url: _url, ...a }) => a),
+          bodyLoaded: true,
+          ...(c.references ? { references: c.references } : {}),
+        }),
+      )
+      .catch((e) => live && setLoadErr({ id, text: (e as Error).message }));
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needsBody, m?.id, p.token, retry]);
 
   const contactOf = (email: string) => p.state.profile.contacts.find((c) => c.email === email.toLowerCase());
   const nameOf = (x: Person) => {
@@ -187,6 +218,14 @@ export default function Reader(p: Props) {
   };
 
   const download = (x: Message) => {
+    if (p.token && x.accountId) {
+      // The original, exactly as the mail server has it.
+      const link = document.createElement('a');
+      link.href = sourceUrl(p.token, x.id);
+      link.download = '';
+      link.click();
+      return;
+    }
     const blob = new Blob([rawMessage(x).file], { type: 'message/rfc822' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -340,7 +379,10 @@ export default function Reader(p: Props) {
     );
   }
 
-  const brand = brandColour(m.from.email);
+  // Sample mail from well-known senders gets a designed look; real mail is shown as it was sent.
+  const brand = p.token ? null : brandColour(m.from.email);
+  const files = (m.attachments ?? []).filter((a) => !a.inline);
+  const err = loadErr?.id === m.id ? loadErr.text : '';
   const isVip = p.state.vips.includes(m.from.email);
   const pill = (x: Person) => (
     <button
@@ -460,21 +502,44 @@ export default function Reader(p: Props) {
               <p>{summarise(body)}</p>
             </div>
           )}
-          {m.html || brand ? (
+          {needsBody && err ? (
+            <div className="msg-body">
+              {m.body}
+              <div className="msg-load-err">
+                Couldn’t download the rest of this message. {err}{' '}
+                <button className="link-btn" onClick={() => setRetry((r) => r + 1)}>
+                  Try Again
+                </button>
+              </div>
+            </div>
+          ) : needsBody ? (
+            <div className="msg-body msg-loading" aria-busy="true">
+              <span className="spinner" aria-hidden /> Loading message…
+            </div>
+          ) : m.html || brand ? (
             <HtmlMail html={m.html || designedMail(m, brand!, p.me, p.myName)} loadRemote={p.state.settings.loadRemote} />
           ) : (
             <div className="msg-body">{body}</div>
           )}
 
-          {m.attachments && m.attachments.length > 0 && (
+          {files.length > 0 && (
             <div className="attachments">
               <div className="att-head">
-                <IPaperclip size={14} /> {m.attachments.length} attachment{m.attachments.length > 1 ? 's' : ''}
+                <IPaperclip size={14} /> {files.length} attachment{files.length > 1 ? 's' : ''}
               </div>
               <div className="att-list">
-                {m.attachments.map((a) => (
+                {files.map((a, i) =>
+                  p.token && a.id && m.accountId ? (
+                    <a key={`${a.id}-${i}`} className="att" href={attachmentUrl(p.token, m.id, a.id, true)} download={a.name}>
+                      <span className={`att-icon ext-${a.name.split('.').pop()}`}>{a.name.split('.').pop()?.toUpperCase()}</span>
+                      <span className="att-text">
+                        <span className="att-name">{a.name}</span>
+                        <span className="att-size">{fileSize(a.size)}</span>
+                      </span>
+                    </a>
+                  ) : (
                   <button
-                    key={a.name}
+                    key={`${a.name}-${i}`}
                     className="att"
                     onClick={() => {
                       const blob = new Blob([`Placeholder for ${a.name}\n`], { type: 'text/plain' });
@@ -493,7 +558,8 @@ export default function Reader(p: Props) {
                       <span className="att-size">{fileSize(a.size)}</span>
                     </span>
                   </button>
-                ))}
+                  ),
+                )}
               </div>
             </div>
           )}

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '../auth/session';
 import { boxName, messagesIn, resetMailData, uid, unreadIn, useMailStore, withDefaults, type Action } from './store';
-import type { BoxId, FlagColor, MailState, Message, Person, Sort } from './types';
-import { createSync, loadMailbox } from '../api';
+import type { AccountSummary, Attachment, BoxId, FlagColor, Folder, MailState, Message, Person, Sort } from './types';
+import { createSync, loadContent, loadMailbox, loadOlder, oauthUrl, reconnectAccount, searchServer } from '../api';
+import SignIn from '../auth/SignIn';
 import Sidebar from './Sidebar';
 import MessageList, { Filter } from './MessageList';
 import Reader from './Reader';
@@ -52,13 +53,29 @@ function useSystemDark() {
 type Store = readonly [MailState, (a: Action) => void];
 export type SyncStatus = 'local' | 'syncing' | 'online' | 'offline';
 
-export default function MailApp({ session, onSignOut, onRename }: { session: Session; onSignOut: () => void; onRename: (name: string) => void }) {
+/* Apply actions here now and send them to the server later (or never, if undone). */
+export type Hold = (actions: Action[], ms: number) => () => void;
+
+export default function MailApp({
+  session,
+  onSignOut,
+  onRename,
+  notice,
+}: {
+  session: Session;
+  onSignOut: () => void;
+  onRename: (name: string) => void;
+  notice?: string;
+}) {
   const me: Person = useMemo(() => ({ name: session.name, email: session.email }), [session]);
-  const [state, rawDispatch] = useMailStore(me);
+  const [state, rawDispatch] = useMailStore(me, !!session.token);
   const syncRef = useRef<ReturnType<typeof createSync> | null>(null);
   const [sync, setSync] = useState<SyncStatus>(session.token ? 'syncing' : 'local');
   const signOutRef = useRef(onSignOut);
   signOutRef.current = onSignOut;
+  const held = useRef(new Map<number, Action[]>());
+  const stateRef = useRef(state);
+  stateRef.current = state;
 
   // With the Mboux server: load the mailbox from it, send every change, and take changes made elsewhere.
   useEffect(() => {
@@ -66,31 +83,75 @@ export default function MailApp({ session, onSignOut, onRename }: { session: Ses
     if (!token) return;
     let unsubscribe = () => {};
     let cancelled = false;
-    const s = createSync(token, (status) => (status === 401 ? signOutRef.current() : setSync('offline')));
-    loadMailbox(token)
-      .then((r) => {
+    let retry = 0;
+    const s = createSync(token, (status) => {
+      if (cancelled) return;
+      if (status === 401) signOutRef.current();
+      else setSync('offline');
+    });
+    syncRef.current = s;
+
+    const load = (delay = 0) => {
+      window.clearTimeout(retry);
+      retry = window.setTimeout(() => {
+        loadMailbox(token)
+          .then((r) => {
+            if (cancelled) return;
+            rawDispatch({ type: 'replace', state: withDefaults(me, r.state) });
+            // Changes still waiting out their undo time stay applied here.
+            for (const actions of held.current.values()) actions.forEach(rawDispatch);
+            setSync('online');
+          })
+          .catch((e) => {
+            if (cancelled) return;
+            if ((e as { status?: number }).status === 401) return signOutRef.current();
+            setSync('offline');
+            load(Math.min(30_000, Math.max(2000, delay * 2)));
+          });
+      }, delay);
+    };
+
+    let opened = false;
+    // Accounts seen fully synced. Until then, mail streaming in is what was already in the mailbox, not new mail.
+    const ready = new Set<string>();
+    const noteReady = () => (stateRef.current.accounts ?? []).forEach((a) => a.status === 'online' && ready.add(a.id));
+    unsubscribe = s.subscribe({
+      actions: (actions) => {
+        noteReady();
+        const before = new Set(stateRef.current.messages.map((m) => m.id));
+        const fresh: Message[] = [];
+        actions.forEach((a) => {
+          rawDispatch(a);
+          if (a.type === 'accounts') a.accounts.forEach((x) => x.status === 'online' && ready.add(x.id));
+          const m = a.type === 'upsert' ? a.message : null;
+          if (m && m.folder === 'inbox' && !m.read && !before.has(m.id) && (!m.accountId || ready.has(m.accountId)) && Date.now() - m.date < 15 * 60_000)
+            fresh.push(m);
+        });
+        if (fresh.length) window.dispatchEvent(new CustomEvent('mboux:newmail', { detail: { messages: fresh } }));
+      },
+      notice: (text) => window.dispatchEvent(new CustomEvent('mboux:notice', { detail: text })),
+      // The first connection loads the mailbox; after a drop, load it again to catch up.
+      open: () => {
         if (cancelled) return;
-        rawDispatch({ type: 'replace', state: withDefaults(me, r.state) });
-        syncRef.current = s;
-        setSync('online');
-        unsubscribe = s.subscribe((actions) =>
-          actions.forEach((a) => {
-            rawDispatch(a);
-            if (a.type === 'upsert' && a.message.folder === 'inbox' && !a.message.read)
-              window.dispatchEvent(new CustomEvent('mboux:newmail', { detail: a.message }));
-          }),
-        );
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        if ((e as { status?: number }).status === 401) signOutRef.current();
-        else setSync('offline');
-      });
+        if (opened) load();
+        opened = true;
+        setSync((x) => (x === 'offline' ? 'syncing' : x));
+      },
+      error: () => !cancelled && setSync('offline'),
+    });
+    load();
+
+    const onHide = () => releaseAll();
+    window.addEventListener('pagehide', onHide);
     return () => {
       cancelled = true;
+      window.clearTimeout(retry);
+      window.removeEventListener('pagehide', onHide);
       unsubscribe();
+      releaseAll();
       syncRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.token, me, rawDispatch]);
 
   const dispatch = useCallback(
@@ -100,6 +161,41 @@ export default function MailApp({ session, onSignOut, onRename }: { session: Ses
     },
     [rawDispatch],
   );
+
+  const hold = useCallback<Hold>(
+    (actions, ms) => {
+      actions.forEach(rawDispatch);
+      if (!syncRef.current) return () => undefined; // demo: nothing to send
+      const timer = window.setTimeout(() => {
+        held.current.delete(timer);
+        actions.forEach((a) => syncRef.current?.push(a));
+      }, ms);
+      held.current.set(timer, actions);
+      return () => {
+        window.clearTimeout(timer);
+        held.current.delete(timer);
+      };
+    },
+    [rawDispatch],
+  );
+
+  // Sends everything still waiting out its undo time, straight away.
+  function releaseAll() {
+    const s = syncRef.current;
+    for (const [timer, actions] of held.current) {
+      window.clearTimeout(timer);
+      actions.forEach((a) => s?.push(a));
+    }
+    held.current.clear();
+    return s?.flush();
+  }
+
+  const signOut = useCallback(async () => {
+    await releaseAll();
+    signOutRef.current();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const store = useMemo(() => [state, dispatch] as const, [state, dispatch]);
 
   const sysDark = useSystemDark();
@@ -107,7 +203,18 @@ export default function MailApp({ session, onSignOut, onRename }: { session: Ses
   const theme = st.theme === 'auto' ? (sysDark ? 'dark' : 'light') : st.theme;
   return (
     <MenuProvider theme={theme}>
-      <MailInner me={me} store={store} onSignOut={onSignOut} onRename={onRename} theme={theme} sync={sync} token={session.token} />
+      <MailInner
+        me={me}
+        store={store}
+        local={rawDispatch}
+        hold={hold}
+        onSignOut={() => void signOut()}
+        onRename={onRename}
+        theme={theme}
+        sync={sync}
+        token={session.token}
+        notice={notice}
+      />
     </MenuProvider>
   );
 }
@@ -120,9 +227,15 @@ function MailInner({
   theme,
   sync,
   token,
+  local,
+  hold,
+  notice,
 }: {
   me: Person;
   store: Store;
+  local: (a: Action) => void;
+  hold: Hold;
+  notice?: string;
   onSignOut: () => void;
   onRename: (name: string) => void;
   theme: string;
@@ -170,10 +283,16 @@ function MailInner({
   }, [box, activeId, pane]);
   const [compose, setCompose] = useState<Draft | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<false | Section>(false);
+  const [addingAccount, setAddingAccount] = useState(false);
+  // Messages the mail server found for a search (they may not have been in the app before).
+  const [serverResults, setServerResults] = useState<{ q: string; ids: Set<string> } | null>(null);
+  const [fetching, setFetching] = useState<'' | 'older' | 'search'>('');
   setRemoteLogos(state.settings.loadRemote);
 
-  // Bin and Junk empty themselves after the time chosen in Mailbox Behaviour.
+  // Bin and Junk empty themselves after the time chosen in Mailbox Behaviour (sample mail only: a real
+  // mail server keeps its own rules, and deleting old mail there can't be undone).
   useEffect(() => {
+    if (token) return;
     const s = stateRef.current.settings;
     const now = Date.now();
     const old = stateRef.current.messages
@@ -189,12 +308,18 @@ function MailInner({
 
   // New mail delivered by the server while the app is open.
   useEffect(() => {
-    const on = (e: Event) => {
-      const m = (e as CustomEvent<Message>).detail;
-      toast(`New message from ${displayName(m.from)}`);
+    const onMail = (e: Event) => {
+      const list = (e as CustomEvent<{ messages: Message[] }>).detail.messages;
+      toast(list.length === 1 ? `New message from ${displayName(list[0].from)}` : `${list.length} new messages`);
     };
-    window.addEventListener('mboux:newmail', on);
-    return () => window.removeEventListener('mboux:newmail', on);
+    const onNotice = (e: Event) => toast((e as CustomEvent<string>).detail, { ttl: 6000 });
+    window.addEventListener('mboux:newmail', onMail);
+    window.addEventListener('mboux:notice', onNotice);
+    if (notice) toast(notice);
+    return () => {
+      window.removeEventListener('mboux:newmail', onMail);
+      window.removeEventListener('mboux:notice', onNotice);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -272,7 +397,8 @@ function MailInner({
             : search.field === 'subject'
               ? [m.subject]
               : [m.subject, m.body, m.from.name, m.from.email, ...m.to.map((t) => t.name + ' ' + t.email)];
-      list = list.filter((m) => hay(m).some((s) => s.toLowerCase().includes(q)));
+      const found = serverResults?.q === q ? serverResults.ids : null;
+      list = list.filter((m) => found?.has(m.id) || hay(m).some((s) => s.toLowerCase().includes(q)));
     }
     switch (filter) {
       case 'unread':
@@ -314,7 +440,7 @@ function MailInner({
       });
     }
     return list;
-  }, [state, box, query, searchAll, filter, me.email, sort, search]);
+  }, [state, box, query, searchAll, filter, me.email, sort, search, serverResults]);
 
   const active = state.messages.find((m) => m.id === activeId) ?? null;
 
@@ -456,14 +582,30 @@ function MailInner({
     }, 230);
   };
 
-  const withUndo = (text: string, change: () => void) => {
-    const snapshot = stateRef.current;
-    change();
+  /* The change shows at once but reaches the mail server only when the Undo toast has gone,
+     so undoing it just puts the messages (and folders) back here. */
+  const withUndo = (text: string, actions: Action[]) => {
+    const now = stateRef.current;
+    const ids = new Set<string>();
+    const folders: Folder[] = [];
+    for (const a of actions) {
+      if (a.type === 'move' || a.type === 'destroy') a.ids.forEach((id) => ids.add(id));
+      if (a.type === 'deleteFolder') {
+        const f = now.folders.find((x) => x.id === a.id);
+        if (f) folders.push(f);
+        now.messages.forEach((m) => m.folder === a.id && ids.add(m.id));
+      }
+    }
+    const before = now.messages.filter((m) => ids.has(m.id));
+    const ttl = 6000;
+    const cancel = hold(actions, ttl);
     toast(text, {
+      ttl,
       undo: () => {
-        dispatch({ type: 'replace', state: snapshot });
+        cancel();
+        folders.forEach((f) => local({ type: 'addFolder', folder: f }));
+        before.forEach((m) => local({ type: 'upsert', message: m }));
       },
-      ttl: 6000,
     });
   };
 
@@ -471,7 +613,7 @@ function MailInner({
     if (!ids.length) return;
     const name = folder === 'trash' ? 'Bin' : boxName(state, folder);
     const label = ids.length > 1 ? `${ids.length} messages` : '1 message';
-    animateOut(ids, () => withUndo(`${label} moved to ${name}`, () => dispatch({ type: 'move', ids, folder })));
+    animateOut(ids, () => withUndo(`${label} moved to ${name}`, [{ type: 'move', ids, folder }]));
   };
 
   const del = (ids: string[]) => {
@@ -480,7 +622,7 @@ function MailInner({
     const drafts = ids.every((id) => state.messages.find((m) => m.id === id)?.folder === 'drafts');
     if (inBin || drafts) {
       animateOut(ids, () =>
-        withUndo(`${ids.length > 1 ? `${ids.length} messages` : 'Message'} deleted`, () => dispatch({ type: 'destroy', ids })),
+        withUndo(`${ids.length > 1 ? `${ids.length} messages` : 'Message'} deleted`, [{ type: 'destroy', ids }]),
       );
     } else move(ids, state.settings.deleteTo === 'archive' ? 'archive' : 'trash');
   };
@@ -509,16 +651,19 @@ function MailInner({
   };
 
   // Addresses you can send from: your own, extra addresses, private relay addresses and your domain.
+  const accounts: AccountSummary[] = useMemo(() => state.accounts ?? [], [state.accounts]);
   const fromOptions = useMemo<Person[]>(() => {
     const pf = state.profile;
     const name = `${pf.firstName} ${pf.lastName}`.trim() || me.name;
+    // Connected: each mail account you added.
+    if (token) return accounts.length ? accounts.map((a) => ({ name: a.name || name, email: a.email })) : [{ name, email: me.email }];
     return [
       { name, email: me.email },
       ...pf.aliases.filter((a) => a.enabled).map((a) => ({ name, email: a.address })),
       ...(pf.domain?.verified ? pf.domain.addresses.map((e) => ({ name, email: e })) : []),
       ...(pf.plan !== 'free' ? pf.hidden.filter((h) => h.active).map((h) => ({ name: h.label, email: h.address })) : []),
     ];
-  }, [state.profile, me]);
+  }, [state.profile, me, token, accounts]);
 
   /* ---------- compose / send ---------- */
   const sigBlock = () => (state.settings.signature.trim() ? `\n\n${state.settings.signature.trim()}` : '');
@@ -527,7 +672,34 @@ function MailInner({
   const newMessage = (to: Person[] = []) =>
     setCompose({ id: uid(), to, cc: [], bcc: [], subject: '', body: sigBlock(), attachments: [], kind: 'new', from: defaultFrom() });
 
-  const reply = (m: Message, kind: 'reply' | 'all' | 'forward', text = '') => {
+  /* A message from the server arrives as a preview; replying or forwarding needs all of it. */
+  const full = async (m: Message): Promise<Message> => {
+    if (!token || m.bodyLoaded !== false) return m;
+    try {
+      const c = await loadContent(token, m.id);
+      const patch: Partial<Message> = {
+        body: c.body,
+        html: c.html ?? undefined,
+        attachments: c.attachments.map(({ url: _u, ...a }) => a),
+        references: c.references,
+        bodyLoaded: true,
+      };
+      local({ type: 'mark', id: m.id, patch });
+      return { ...m, ...patch };
+    } catch (e) {
+      toast((e as Error).message);
+      return m;
+    }
+  };
+
+  // Attachments of a message on the server are sent again straight from it.
+  const reuse = (m: Message, list: Attachment[] = []) =>
+    list
+      .filter((a) => !a.cid)
+      .map((a) => (token && !a.source && a.id ? { ...a, source: { kind: 'part' as const, messageId: m.id, part: a.id } } : a));
+
+  const reply = async (orig: Message, kind: 'reply' | 'all' | 'forward', text = '') => {
+    const m = await full(orig);
     const prefix = kind === 'forward' ? 'Fwd: ' : 'Re: ';
     const subject = m.subject.replace(/^(re|fwd?):\s*/i, '');
     let to: Person[] = [];
@@ -548,39 +720,58 @@ function MailInner({
       bcc: [],
       subject: prefix + subject,
       body,
-      attachments: kind === 'forward' ? m.attachments ?? [] : [],
+      attachments: kind === 'forward' ? reuse(m, m.attachments) : [],
       replyToId: m.id,
       kind,
       // Reply from the address the message was sent to, when it is one of yours.
-      from: fromOptions.find((o) => [...m.to, ...m.cc].some((x) => x.email === o.email)) ?? defaultFrom(),
+      from:
+        fromOptions.find((o) => [...m.to, ...m.cc].some((x) => x.email === o.email)) ??
+        fromOf(m.accountId) ??
+        defaultFrom(),
     });
   };
 
-  const editDraft = (m: Message) =>
+  const fromOf = (accountId?: string) => {
+    const a = accounts.find((x) => x.id === accountId);
+    return a ? fromOptions.find((o) => o.email === a.email) : undefined;
+  };
+
+  const editDraft = async (orig: Message) => {
+    const m = await full(orig);
     setCompose({
       id: m.id,
       to: m.to,
       cc: m.cc,
-      bcc: [],
+      bcc: m.bcc ?? [],
       subject: m.subject,
       body: m.body,
-      attachments: m.attachments ?? [],
-      kind: 'new',
+      attachments: reuse(m, m.attachments),
+      replyToId: m.replyOf?.id,
+      kind: m.replyOf?.kind === 'forward' ? 'forward' : m.replyOf ? 'reply' : 'new',
+      from: fromOf(m.accountId) ?? defaultFrom(),
     });
+  };
 
-  const draftToMessage = (d: Draft, folder: string, date = Date.now()): Message => ({
-    id: d.id,
-    folder,
-    from: d.from ?? me,
-    to: d.to,
-    cc: d.cc,
-    subject: d.subject,
-    body: d.body,
-    date,
-    read: true,
-    flag: null,
-    attachments: d.attachments,
-  });
+  const draftToMessage = (d: Draft, folder: string, date = Date.now()): Message => {
+    const from = d.from ?? defaultFrom() ?? me;
+    const account = accounts.find((a) => a.email.toLowerCase() === from.email.toLowerCase());
+    return {
+      id: d.id,
+      folder,
+      from,
+      to: d.to,
+      cc: d.cc,
+      bcc: d.bcc,
+      subject: d.subject,
+      body: d.body,
+      date,
+      read: true,
+      flag: null,
+      attachments: d.attachments,
+      ...(account ? { accountId: account.id } : {}),
+      ...(d.replyToId ? { replyOf: { id: d.replyToId, kind: d.kind === 'forward' ? ('forward' as const) : ('reply' as const) } } : {}),
+    };
+  };
 
   const saveDraft = useCallback(
     (d: Draft) => {
@@ -642,6 +833,13 @@ function MailInner({
 
   const deliver = (d: Draft) => {
     const sent = draftToMessage({ ...d, id: uid() }, 'sent');
+    if (token) {
+      // The server sends it, then marks the original replied or forwarded. The draft goes after the
+      // message is queued, so attachments kept from the draft can still be read.
+      dispatch({ type: 'upsert', message: { ...sent, delivery: 'Sending…' } });
+      dispatch({ type: 'remove', id: d.id });
+      return;
+    }
     dispatch({ type: 'remove', id: d.id });
     dispatch({ type: 'upsert', message: sent });
     if (d.replyToId) {
@@ -674,7 +872,8 @@ function MailInner({
       toast('Message sent');
       return;
     }
-    dispatch({ type: 'remove', id: d.id });
+    // Out of sight while the Undo Send timer runs; with a mail server the draft itself stays until the message is queued.
+    (token ? local : dispatch)({ type: 'remove', id: d.id });
     let cancelled = false;
     const timer = window.setTimeout(() => {
       if (!cancelled) deliver(d);
@@ -692,6 +891,7 @@ function MailInner({
 
   /* ---------- simulated incoming mail ---------- */
   useEffect(() => {
+    if (token) return;
     let i = 0;
     const t = window.setInterval(() => {
       if (i >= INCOMING.length) return;
@@ -699,7 +899,7 @@ function MailInner({
       receive(item.from, item.subject, item.body);
     }, 90_000);
     return () => window.clearInterval(t);
-  }, [receive]);
+  }, [receive, token]);
 
   /* ---------- keyboard ---------- */
   useEffect(() => {
@@ -850,12 +1050,89 @@ function MailInner({
   ].join(' ');
 
 
+  /* ---------- connected: older mail, searching the server, accounts that need attention ---------- */
+  const q = query.trim().toLowerCase();
+  const fetchOlder = async () => {
+    if (!token || fetching) return;
+    setFetching('older');
+    try {
+      const r = await loadOlder(token, box);
+      if (!r.added) toast('No older messages');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setFetching('');
+    }
+  };
+  const searchOnServer = async () => {
+    if (!token || !q || fetching) return;
+    setFetching('search');
+    try {
+      const r = await searchServer(token, query.trim());
+      r.items.forEach((m) => local({ type: 'upsert', message: m }));
+      setServerResults({ q, ids: new Set(r.items.map((m) => m.id)) });
+      if (!r.items.length) toast('Nothing more found on the mail server');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setFetching('');
+    }
+  };
+  const listFooter = !token ? undefined : q ? (
+    serverResults?.q === q ? undefined : (
+      <div className="list-more">
+        <button onClick={() => void searchOnServer()} disabled={!!fetching}>
+          {fetching === 'search' ? 'Searching…' : 'Search on Server'}
+        </button>
+      </div>
+    )
+  ) : box === 'vip' || box === 'flagged' ? undefined : (
+    <div className="list-more">
+      <button onClick={() => void fetchOlder()} disabled={!!fetching}>
+        {fetching === 'older' ? 'Loading…' : 'Load Older Messages'}
+      </button>
+    </div>
+  );
+
+  const troubled = accounts.filter((a) => a.status === 'error' || a.status === 'reauth');
+  const fixAccount = async (a: AccountSummary) => {
+    if (!token) return;
+    if (a.status === 'reauth') {
+      if (a.provider === 'google' || a.provider === 'microsoft') window.location.href = oauthUrl(a.provider, { hint: a.email, token });
+      else setSettingsOpen('account');
+      return;
+    }
+    try {
+      await reconnectAccount(token, a.id);
+      toast(`Reconnecting ${a.email}…`);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  const listBanner = troubled.length ? (
+    <div className="acct-banner" role="status">
+      <span>
+        {troubled.length === 1
+          ? troubled[0].status === 'reauth'
+            ? `Sign in to ${troubled[0].email} again to keep getting mail.`
+            : `Can’t connect to ${troubled[0].email}.`
+          : `${troubled.length} accounts need attention.`}
+      </span>
+      {troubled.length === 1 ? (
+        <button onClick={() => void fixAccount(troubled[0])}>{troubled[0].status === 'reauth' ? 'Sign In' : 'Retry'}</button>
+      ) : (
+        <button onClick={() => setSettingsOpen('account')}>Show</button>
+      )}
+    </div>
+  ) : undefined;
+
   const people = useMemo(() => {
     const seen = new Map<string, Person>();
-    for (const p of KNOWN_PEOPLE) seen.set(p.email, p);
+    if (!token) for (const p of KNOWN_PEOPLE) seen.set(p.email, p);
+    for (const c of state.profile.contacts ?? []) if (c.email) seen.set(c.email, { name: `${c.first} ${c.last}`.trim(), email: c.email });
     for (const m of state.messages) for (const p of [m.from, ...m.to, ...m.cc]) if (p.email !== me.email && !seen.has(p.email)) seen.set(p.email, p);
     return [...seen.values()];
-  }, [state.messages, me.email]);
+  }, [state.messages, state.profile.contacts, me.email, token]);
 
   return (
     <div className="mail-shell" data-theme={theme}>
@@ -930,14 +1207,19 @@ function MailInner({
           onDropMessages={(ids, b) => move(ids, b)}
           onAddFolder={(name) => {
             const id = `f:${uid()}`;
-            dispatch({ type: 'addFolder', folder: { id, name } });
+            const acc = accounts.find((a) => a.email === state.settings.defaultFrom) ?? accounts[0];
+            dispatch({ type: 'addFolder', folder: { id, name, ...(acc ? { accountId: acc.id } : {}) } });
             toast(`Folder “${name}” created`);
           }}
           onRenameFolder={(id, name) => dispatch({ type: 'renameFolder', id, name })}
           onDeleteFolder={(id) => {
             const f = state.folders.find((x) => x.id === id);
             if (!f || !window.confirm(`Delete the folder “${f.name}”? Its messages will move to the Bin.`)) return;
-            withUndo(`Folder “${f.name}” deleted`, () => dispatch({ type: 'deleteFolder', id }));
+            const inside = state.messages.filter((m) => m.folder === id).map((m) => m.id);
+            withUndo(`Folder “${f.name}” deleted`, [
+              ...(token && inside.length ? [{ type: 'move' as const, ids: inside, folder: 'trash' }] : []),
+              { type: 'deleteFolder', id },
+            ]);
             if (box === id) chooseBox('inbox');
           }}
           onToggleSidebar={() => {
@@ -1009,10 +1291,14 @@ function MailInner({
           me={me}
           myPhoto={state.profile.photo}
           showCategories={state.settings.categories && box === 'inbox'}
+          footer={listFooter}
+          banner={listBanner}
         />
       </div>
       <div className="col-reader">
         <Reader
+          token={token}
+          onContent={(id, patch) => local({ type: 'mark', id, patch })}
           state={state}
           message={active}
           selectedCount={selected.size}
@@ -1087,6 +1373,7 @@ function MailInner({
         <Compose
           key={compose.id + (compose.kind ?? '')}
           draft={compose}
+          token={token}
           me={me}
           people={people}
           fromOptions={fromOptions}
@@ -1121,13 +1408,23 @@ function MailInner({
           vips={state.vips}
           onChange={(patch) => dispatch({ type: 'settings', patch })}
           onRemoveVip={(email) => dispatch({ type: 'vip', email })}
-          onReset={() => {
-            resetMailData(me.email);
-            dispatch({ type: 'replace', state: seedState(me) });
-            setActiveId(null);
-            setBox('inbox');
-            toast('Sample mail restored');
+          token={token}
+          accounts={accounts}
+          onAddAccount={() => {
+            setSettingsOpen(false);
+            setAddingAccount(true);
           }}
+          onReset={
+            token
+              ? undefined
+              : () => {
+                  resetMailData(me.email);
+                  dispatch({ type: 'replace', state: seedState(me) });
+                  setActiveId(null);
+                  setBox('inbox');
+                  toast('Sample mail restored');
+                }
+          }
           onSignOut={onSignOut}
           onClose={() => setSettingsOpen(false)}
           profile={state.profile}
@@ -1149,7 +1446,7 @@ function MailInner({
             toast(`${ids.length} message${ids.length > 1 ? 's' : ''} archived`);
           }}
           onDelete={(ids) => {
-            withUndo(`${ids.length} message${ids.length > 1 ? 's' : ''} moved to Bin`, () => dispatch({ type: 'move', ids, folder: 'trash' }));
+            withUndo(`${ids.length} message${ids.length > 1 ? 's' : ''} moved to Bin`, [{ type: 'move', ids, folder: 'trash' }]);
           }}
           onUnsubscribe={(email, ids) => {
             const pf = stateRef.current.profile;
@@ -1172,6 +1469,22 @@ function MailInner({
           onSignOut={onSignOut}
           onToast={(t) => toast(t)}
           onOpenSettings={() => setSettingsOpen('account')}
+          onOpenAccounts={() => {
+            setProfileOpen(false);
+            setSettingsOpen('account');
+          }}
+        />
+      )}
+
+      {addingAccount && token && (
+        <SignIn
+          mode="add"
+          token={token}
+          onCancel={() => setAddingAccount(false)}
+          onAdded={(a) => {
+            setAddingAccount(false);
+            toast(`${a.email} added. Its mail is on the way`);
+          }}
         />
       )}
 

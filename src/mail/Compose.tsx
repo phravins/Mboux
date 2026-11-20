@@ -2,6 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { IClose, IPaperclip, ISend } from '../Icons';
 import type { Attachment, Person } from './types';
 import { displayName, fileSize, parseAddress } from './util';
+import { uploadFile } from '../api';
+
+const MAX_FILE = 25 * 1024 * 1024;
 
 export interface Draft {
   id: string;
@@ -25,9 +28,12 @@ interface Props {
   onSaveDraft: (d: Draft) => void;
   onDiscard: (d: Draft) => void;
   onClose: () => void;
+  /* Signed in with real mailboxes: attachments are uploaded to the Mboux server as they're added. */
+  token?: string;
 }
 
-export default function Compose({ draft, me, people, fromOptions, onSend, onSaveDraft, onDiscard, onClose }: Props) {
+export default function Compose({ draft, me, people, fromOptions, onSend, onSaveDraft, onDiscard, onClose, token }: Props) {
+  const [uploads, setUploads] = useState<{ key: string; name: string; size: number }[]>([]);
   const [d, setD] = useState<Draft>(draft);
   const [showCc, setShowCc] = useState(draft.cc.length > 0 || draft.bcc.length > 0);
   const [closing, setClosing] = useState<null | 'send' | 'close'>(null);
@@ -72,7 +78,36 @@ export default function Compose({ draft, me, people, fromOptions, onSend, onSave
     window.setTimeout(after, kind === 'send' ? 340 : 220);
   };
 
+  const addFiles = (picked: File[]) => {
+    if (!token) {
+      update({ attachments: [...d.attachments, ...picked.map((f) => ({ name: f.name, size: f.size }))] });
+      return;
+    }
+    for (const f of picked) {
+      if (f.size > MAX_FILE) {
+        setError(`${f.name} is larger than 25 MB.`);
+        continue;
+      }
+      const key = Math.random().toString(36).slice(2);
+      setUploads((u) => [...u, { key, name: f.name, size: f.size }]);
+      uploadFile(token, f)
+        .then((r) => {
+          dirty.current = true;
+          setD((cur) => ({
+            ...cur,
+            attachments: [...cur.attachments, { name: r.name, size: r.size, mime: r.mime, id: r.id, source: { kind: 'upload', id: r.id } }],
+          }));
+        })
+        .catch((x) => setError((x as Error).message))
+        .finally(() => setUploads((u) => u.filter((y) => y.key !== key)));
+    }
+  };
+
   const send = () => {
+    if (uploads.length) {
+      setError('Wait for the attachments to finish uploading.');
+      return;
+    }
     if (d.to.length + d.cc.length + d.bcc.length === 0) {
       setError('Add at least one recipient.');
       return;
@@ -147,9 +182,9 @@ export default function Compose({ draft, me, people, fromOptions, onSend, onSave
             multiple
             hidden
             onChange={(e) => {
-              const files = Array.from(e.target.files || []).map((f) => ({ name: f.name, size: f.size }));
-              update({ attachments: [...d.attachments, ...files] });
+              const picked = Array.from(e.target.files || []);
               e.target.value = '';
+              addFiles(picked);
             }}
           />
         </div>
@@ -216,7 +251,7 @@ export default function Compose({ draft, me, people, fromOptions, onSend, onSave
           onChange={(e) => update({ body: e.target.value })}
           aria-label="Message body"
         />
-        {d.attachments.length > 0 && (
+        {(d.attachments.length > 0 || uploads.length > 0) && (
           <div className="cmp-atts">
             {d.attachments.map((a, i) => (
               <span key={`${a.name}-${i}`} className="cmp-att">
@@ -225,6 +260,12 @@ export default function Compose({ draft, me, people, fromOptions, onSend, onSave
                 <button aria-label={`Remove ${a.name}`} onClick={() => update({ attachments: d.attachments.filter((_, j) => j !== i) })}>
                   <IClose size={9} />
                 </button>
+              </span>
+            ))}
+            {uploads.map((u) => (
+              <span key={u.key} className="cmp-att uploading">
+                <IPaperclip size={12} />
+                {u.name} <em>Uploading…</em>
               </span>
             ))}
           </div>

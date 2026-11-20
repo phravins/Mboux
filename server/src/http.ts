@@ -1,0 +1,63 @@
+/* Small HTTP helpers shared by the API routes. */
+import type http from 'node:http';
+import zlib from 'node:zlib';
+
+export class HttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+export function send(req: http.IncomingMessage, res: http.ServerResponse, status: number, body: unknown) {
+  const json = JSON.stringify(body);
+  const headers: http.OutgoingHttpHeaders = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  };
+  if (json.length > 1024 && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+    headers['content-encoding'] = 'gzip';
+    res.writeHead(status, headers);
+    res.end(zlib.gzipSync(json));
+  } else {
+    res.writeHead(status, headers);
+    res.end(json);
+  }
+}
+
+export function readRaw(req: http.IncomingMessage, max: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size > max) {
+        reject(new HttpError(413, 'That is too large.'));
+        req.destroy();
+      } else chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+export async function readBody(req: http.IncomingMessage, max = 5 * 1024 * 1024): Promise<any> {
+  const buf = await readRaw(req, max);
+  if (!buf.length) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'Invalid JSON.');
+  }
+}
+
+export function tokenOf(req: http.IncomingMessage, url: URL): string | undefined {
+  const h = req.headers.authorization;
+  if (h && h.startsWith('Bearer ')) return h.slice(7);
+  return url.searchParams.get('token') ?? undefined;
+}
+
+/* Header-safe file name for downloads. */
+export function contentDisposition(kind: 'inline' | 'attachment', name: string) {
+  const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, '_');
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}

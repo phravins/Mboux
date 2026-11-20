@@ -1,247 +1,462 @@
-/* Mboux Mail server: accounts, mailboxes, live updates and the website itself, on Node's own HTTP server. */
+/* Mboux Mail server: connects people's own mailboxes (IMAP/SMTP), keeps a local copy in sync,
+   and serves the app, its API and live updates on Node's own HTTP server. */
 import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { promises as fsp, createReadStream, statSync } from 'node:fs';
-import { Storage, HttpError, type Delivery } from './storage';
-import { sendExternal, outgoingConfigured } from './mailer';
-import { ACTION_TYPES, messagesIn, type Action } from '../../src/mail/reducer';
-import type { Person } from '../../src/mail/types';
 import crypto from 'node:crypto';
+import { promises as fsp, createReadStream, statSync } from 'node:fs';
+import { DB } from './db';
+import { initVault, sign, signedOk } from './vault';
+import { Store, summary, type Account } from './store';
+import { MailCache } from './mail/cache';
+import { MailService } from './mail/service';
+import { Outbox } from './send/outbox';
+import { listen, broadcast } from './events';
+import { HttpError, send, readBody, readRaw, tokenOf, contentDisposition } from './http';
+import { discover } from './accounts/discover';
+import { PRESETS, presetConfig, type AccountConfig, type ServerSettings } from './accounts/providers';
+import { verifyImap, verifySmtp, rememberAccessToken, forgetAccessToken, AuthProblem } from './accounts/connection';
+import { startUrl, takePending, exchangeCode, oauthConfigured, isOAuthProvider, type OAuthProvider } from './auth/oauth';
+import { clientFolder } from './sync/worker';
+import { ACTION_TYPES, messagesIn, type Action } from '../../src/mail/reducer';
+import type { Provider } from '../../src/mail/types';
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '0.0.0.0';
-const ROOT = path.resolve(__dirname, '../../../..'); // app/
+const ROOT = path.resolve(__dirname, '../../../..');
 const STATIC_DIR = path.join(ROOT, 'dist');
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'server', 'data');
-const MAX_BODY = 5 * 1024 * 1024;
 const MAX_ACTIONS = 1000;
+const MAX_UPLOAD = 25 * 1024 * 1024;
 
-const store = new Storage(DATA_DIR);
+const db = new DB(DATA_DIR);
+initVault(DATA_DIR);
+const store = new Store(db);
+const cache = new MailCache(db);
+const svc = new MailService(store, cache);
+const outbox = new Outbox(svc, path.join(DATA_DIR, 'uploads'));
+svc.outbox = outbox;
 
-/* ---------- live updates (server-sent events), per account ---------- */
-interface Listener {
-  clientId: string;
-  res: http.ServerResponse;
+/* ---------- rate limits (token buckets per address) ---------- */
+function limiter(rate: number, burst: number) {
+  const buckets = new Map<string, { tokens: number; at: number }>();
+  setInterval(() => {
+    const old = Date.now() - 10 * 60_000;
+    for (const [k, b] of buckets) if (b.at < old) buckets.delete(k);
+  }, 60_000).unref();
+  return (key: string) => {
+    const now = Date.now();
+    const b = buckets.get(key) ?? { tokens: burst, at: now };
+    b.tokens = Math.min(burst, b.tokens + ((now - b.at) / 1000) * rate);
+    b.at = now;
+    buckets.set(key, b);
+    if (b.tokens < 1) return false;
+    b.tokens -= 1;
+    return true;
+  };
 }
-const listeners = new Map<string, Set<Listener>>();
-function broadcast(email: string, fromClient: string, actions: Action[]) {
-  const set = listeners.get(email);
-  if (!set) return;
-  const payload = `event: actions\ndata: ${JSON.stringify({ from: fromClient, actions })}\n\n`;
-  for (const l of set) if (l.clientId !== fromClient) l.res.write(payload);
-}
-
-/* Hand new mail to the recipients' open windows. */
-function deliver(list: Delivery[]) {
-  for (const d of list) broadcast(d.email, '', d.actions);
-}
-
-/* ---------- simple per-address rate limit (token bucket) ---------- */
-const buckets = new Map<string, { tokens: number; at: number }>();
-const RATE = 60; // requests per second
-const BURST = 200;
-function allow(ip: string) {
-  const now = Date.now();
-  const b = buckets.get(ip) ?? { tokens: BURST, at: now };
-  b.tokens = Math.min(BURST, b.tokens + ((now - b.at) / 1000) * RATE);
-  b.at = now;
-  if (b.tokens < 1) {
-    buckets.set(ip, b);
-    return false;
-  }
-  b.tokens -= 1;
-  buckets.set(ip, b);
-  return true;
-}
-setInterval(() => {
-  const old = Date.now() - 60_000;
-  for (const [ip, b] of buckets) if (b.at < old) buckets.delete(ip);
-}, 60_000).unref();
+const allow = limiter(60, 200);
+const allowSignIn = limiter(10 / 60, 10); // ten sign-in attempts, then one every six seconds
 
 /* ---------- helpers ---------- */
-function send(req: http.IncomingMessage, res: http.ServerResponse, status: number, body: unknown) {
-  const json = JSON.stringify(body);
-  const headers: http.OutgoingHttpHeaders = {
-    'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store',
-  };
-  if (json.length > 1024 && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
-    headers['content-encoding'] = 'gzip';
-    res.writeHead(status, headers);
-    res.end(zlib.gzipSync(json));
-  } else {
-    res.writeHead(status, headers);
-    res.end(json);
-  }
+function requireUser(req: http.IncomingMessage, url: URL): string {
+  const id = store.userFor(tokenOf(req, url));
+  if (!id) throw new HttpError(401, 'Please sign in again.');
+  return id;
 }
 
-function readBody(req: http.IncomingMessage): Promise<any> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => {
-      size += c.length;
-      if (size > MAX_BODY) {
-        reject(new HttpError(413, 'Request too large.'));
-        req.destroy();
-      } else chunks.push(c);
-    });
-    req.on('end', () => {
-      if (!chunks.length) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        reject(new HttpError(400, 'Invalid JSON.'));
-      }
-    });
-    req.on('error', reject);
+function optionalUser(req: http.IncomingMessage, url: URL): string | null {
+  return store.userFor(tokenOf(req, url));
+}
+
+function ownAccount(userId: string, id: string): Account {
+  const a = store.account(id);
+  if (!a || a.userId !== userId) throw new HttpError(404, 'That account is not connected.');
+  return a;
+}
+
+const me = (userId: string) => store.person(userId);
+
+function redirect(res: http.ServerResponse, to: string) {
+  res.writeHead(302, { location: to, 'cache-control': 'no-store' });
+  res.end();
+}
+
+/* One-time codes handed to the browser after an OAuth sign-in, swapped for a session token. */
+const signinCodes = new Map<string, { userId: string; at: number }>();
+setInterval(() => {
+  const old = Date.now() - 5 * 60_000;
+  for (const [k, v] of signinCodes) if (v.at < old) signinCodes.delete(k);
+}, 60_000).unref();
+
+/* Server settings typed in by hand, checked field by field. */
+function settingsFrom(v: any, email: string): ServerSettings {
+  const host = String(v?.host ?? '').trim().toLowerCase();
+  const port = Number(v?.port);
+  const security = ['tls', 'starttls', 'none'].includes(v?.security) ? v.security : 'tls';
+  if (!/^[a-z0-9.-]+$/.test(host) || host.length > 253) throw new HttpError(400, 'Enter a valid server name.');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, 'Enter a valid port.');
+  return { host, port, security, user: String(v?.user || email).trim().slice(0, 320) };
+}
+
+/* Adds an account (or updates its sign-in) and works out which Mboux user it belongs to. */
+function saveAccount(o: {
+  currentUser: string | null;
+  email: string;
+  name: string;
+  provider: Provider;
+  config: AccountConfig;
+  secret: { password?: string; refreshToken?: string };
+}): { userId: string; account: Account; isNew: boolean } {
+  const existing = store.accountByEmail(o.email);
+  if (existing) {
+    if (o.currentUser && existing.userId !== o.currentUser)
+      throw new HttpError(409, `${o.email} is already connected by someone else on this server.`);
+    const secret = { ...store.secret(existing.id), ...o.secret };
+    store.updateAccount(existing.id, { config: o.config, secret });
+    store.setStatus(existing.id, 'connecting', null);
+    svc.startAccount(existing.id);
+    return { userId: existing.userId, account: store.account(existing.id)!, isNew: false };
+  }
+  const userId = o.currentUser ?? store.createUser(o.name);
+  const account = store.addAccount(userId, { email: o.email, name: o.name, provider: o.provider, config: o.config, secret: o.secret });
+  svc.startAccount(account.id);
+  return { userId, account, isNew: true };
+}
+
+function afterAccountChange(userId: string, fromClient = '') {
+  broadcast(userId, [{ type: 'accounts', accounts: store.accountsOf(userId).map(summary) }], fromClient);
+}
+
+/* Pictures inside an HTML message point at cid: parts; turn them into links the browser can load. */
+function rewriteCids(id: string, html: string, attachments: { id?: string; cid?: string }[]) {
+  const byCid = new Map(attachments.filter((a) => a.cid && a.id).map((a) => [a.cid!.toLowerCase(), a.id!]));
+  return html.replace(/\bcid:([^"'\s)>]+)/gi, (all, cid: string) => {
+    const part = byCid.get(decodeURIComponent(cid).replace(/^<|>$/g, '').toLowerCase());
+    return part ? attachmentUrl(id, part) : all;
   });
 }
 
-function tokenOf(req: http.IncomingMessage, url: URL): string | undefined {
-  const h = req.headers.authorization;
-  if (h && h.startsWith('Bearer ')) return h.slice(7);
-  return url.searchParams.get('token') ?? undefined;
-}
-
-function requireUser(req: http.IncomingMessage, url: URL): Person {
-  const me = store.whoIs(tokenOf(req, url));
-  if (!me) throw new HttpError(401, 'Please sign in again.');
-  return me;
-}
+const attachmentUrl = (id: string, part: string) =>
+  `/api/attachments/${encodeURIComponent(id)}/${encodeURIComponent(part)}?sig=${sign(`${id}:${part}`)}`;
 
 /* ---------- API ---------- */
 async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
   const route = `${req.method} ${url.pathname}`;
+  const parts = url.pathname.split('/').map((p) => decodeURIComponent(p)); // ['', 'api', …]
+
   switch (route) {
     case 'GET /api/health':
-      return send(req, res, 200, { ok: true, name: 'mboux', outgoingMail: outgoingConfigured(), incomingMail: !!process.env.INBOUND_KEY, ...store.stats() });
+      return send(req, res, 200, {
+        ok: true,
+        name: 'mboux',
+        oauth: { google: oauthConfigured('google'), microsoft: oauthConfigured('microsoft') },
+        providers: Object.values(PRESETS).map((p) => ({ id: p.id, label: p.label, auth: p.auth, domains: p.domains, help: p.help })),
+        ...store.stats(),
+      });
 
-    case 'POST /api/session': {
+    /* ---------- connecting a mailbox ---------- */
+    case 'POST /api/discover': {
       const b = await readBody(req);
-      const session = await store.signIn(String(b.email ?? ''), String(b.password ?? ''), b.name, !!b.create, String(req.headers['user-agent'] ?? ''));
-      return send(req, res, 200, session);
+      const email = String(b.email ?? '').trim().toLowerCase();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new HttpError(400, 'Enter a valid email address.');
+      const d = await discover(email);
+      return send(req, res, 200, { ...d, oauth: d.provider === 'google' || d.provider === 'microsoft' ? oauthConfigured(d.provider) : false });
     }
 
+    case 'POST /api/connect': {
+      if (!allowSignIn(req.socket.remoteAddress || '')) throw new HttpError(429, 'Too many sign-in attempts. Wait a minute and try again.');
+      const b = await readBody(req);
+      const email = String(b.email ?? '').trim().toLowerCase();
+      const password = String(b.password ?? '');
+      const provider = (['icloud', 'yahoo', 'other', 'google', 'microsoft'].includes(b.provider) ? b.provider : 'other') as Provider;
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new HttpError(400, 'Enter a valid email address.');
+      if (!password) throw new HttpError(400, 'Enter the password for this account.');
+      let config: AccountConfig;
+      if (b.imap && b.smtp) {
+        config = { imap: settingsFrom(b.imap, email), smtp: settingsFrom(b.smtp, email), auth: 'password', savesSentCopy: !!b.savesSentCopy };
+      } else if (provider === 'icloud' || provider === 'yahoo') {
+        config = presetConfig(PRESETS[provider], email);
+      } else {
+        const d = await discover(email);
+        if (!d.config) throw new HttpError(422, "Couldn't find the mail servers for this address. Enter them manually.");
+        config = { ...d.config, auth: 'password' };
+      }
+      // Google and Microsoft accounts can still use an app password if their admin allows it.
+      try {
+        await verifyImap(config.imap, { password });
+        await verifySmtp(config.smtp, { password });
+      } catch (e) {
+        throw new HttpError(e instanceof AuthProblem ? 401 : 502, (e as Error).message);
+      }
+      const current = optionalUser(req, url);
+      const name = String(b.name || '').trim().slice(0, 80) || email.split('@')[0];
+      const r = saveAccount({ currentUser: current, email, name, provider, config, secret: { password } });
+      afterAccountChange(r.userId);
+      if (current) return send(req, res, 200, { account: summary(r.account) });
+      const token = store.createSession(r.userId, String(req.headers['user-agent'] ?? ''));
+      return send(req, res, 200, { token, me: me(r.userId), account: summary(r.account) });
+    }
+
+    case 'POST /api/signin-code': {
+      const b = await readBody(req);
+      const c = signinCodes.get(String(b.code ?? ''));
+      signinCodes.delete(String(b.code ?? ''));
+      if (!c || Date.now() - c.at > 5 * 60_000) throw new HttpError(401, 'That sign-in link has expired. Please sign in again.');
+      const token = store.createSession(c.userId, String(req.headers['user-agent'] ?? ''));
+      return send(req, res, 200, { token, me: me(c.userId) });
+    }
+
+    /* ---------- sessions ---------- */
     case 'DELETE /api/session': {
       const t = tokenOf(req, url);
-      if (t) store.signOut(t);
+      if (t) store.endSession(t);
       return send(req, res, 200, { ok: true });
     }
 
-    case 'POST /api/password': {
-      requireUser(req, url);
-      const b = await readBody(req);
-      await store.changePassword(tokenOf(req, url)!, b.current, b.next);
-      return send(req, res, 200, { ok: true });
-    }
-
-    case 'GET /api/sessions': {
+    case 'GET /api/sessions':
       requireUser(req, url);
       return send(req, res, 200, { sessions: store.listSessions(tokenOf(req, url)!) });
-    }
 
-    case 'DELETE /api/sessions': {
+    case 'DELETE /api/sessions':
       requireUser(req, url);
-      const id = url.searchParams.get('id');
-      return send(req, res, 200, { ended: store.endSessions(tokenOf(req, url)!, id) });
-    }
+      return send(req, res, 200, { ended: store.endSessions(tokenOf(req, url)!, url.searchParams.get('id')) });
 
+    /* ---------- mail ---------- */
     case 'GET /api/mailbox': {
-      const me = requireUser(req, url);
-      return send(req, res, 200, { me, state: await store.mailbox(me) });
+      const userId = requireUser(req, url);
+      return send(req, res, 200, { me: me(userId), state: svc.state(userId) });
     }
 
     case 'GET /api/messages': {
-      // Paged and searchable, so very large mailboxes never need to be sent at once.
-      const me = requireUser(req, url);
-      const state = await store.mailbox(me);
+      const userId = requireUser(req, url);
+      const state = svc.state(userId);
       const box = url.searchParams.get('box') || 'inbox';
       const q = (url.searchParams.get('q') || '').toLowerCase();
       const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
       const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit') || 50)));
       let list = messagesIn(state, box);
-      if (q)
-        list = list.filter((m) =>
-          [m.subject, m.body, m.from.name, m.from.email].some((s) => s.toLowerCase().includes(q)),
-        );
+      if (q) list = list.filter((m) => [m.subject, m.body, m.from.name, m.from.email].some((s) => s.toLowerCase().includes(q)));
       return send(req, res, 200, { total: list.length, offset, items: list.slice(offset, offset + limit) });
     }
 
+    case 'GET /api/search': {
+      const userId = requireUser(req, url);
+      const q = (url.searchParams.get('q') || '').trim().slice(0, 200);
+      if (!q) return send(req, res, 200, { items: [] });
+      const accounts = store.accountsOf(userId);
+      if (url.searchParams.get('server') === '1') {
+        const found = await Promise.all(accounts.map((a) => svc.worker(a.id).searchServer(q).catch(() => [] as string[])));
+        const items = found.flat().map((id) => cache.message(id)?.message).filter(Boolean);
+        return send(req, res, 200, { items });
+      }
+      return send(req, res, 200, { items: cache.search(accounts.map((a) => a.id), q) });
+    }
+
+    case 'POST /api/uploads': {
+      const userId = requireUser(req, url);
+      const data = await readRaw(req, MAX_UPLOAD);
+      const name = String(url.searchParams.get('name') || 'attachment');
+      const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].slice(0, 120);
+      return send(req, res, 200, outbox.saveUpload(userId, name, mime, data));
+    }
+
     case 'POST /api/actions': {
-      const me = requireUser(req, url);
+      const userId = requireUser(req, url);
       const b = await readBody(req);
       const actions: Action[] = Array.isArray(b.actions) ? b.actions : [];
       if (actions.length > MAX_ACTIONS) throw new HttpError(413, 'Too many changes in one request.');
-      if (!actions.every((a) => a && typeof a === 'object' && ACTION_TYPES.has(a.type)))
-        throw new HttpError(400, 'Unknown change.');
-      const result = await store.apply(me, actions);
-      broadcast(me.email, String(b.clientId || ''), actions);
-      deliver(result.deliveries);
-      // Mail to outside addresses goes through the outgoing mail server, then the sender's copy says how it went.
-      for (const o of result.outbound) {
-        void sendExternal(o.sender, o.to, o.cc, o.subject, o.body).then((status) => deliver([store.markDelivery(me, o.messageId, status)]));
-      }
-      return send(req, res, 200, { ok: true, applied: actions.length, delivered: result.deliveries.length });
-    }
-
-    case 'POST /api/inbound': {
-      // For a mail gateway (for example an SMTP relay's inbound webhook). Needs INBOUND_KEY.
-      const key = process.env.INBOUND_KEY;
-      const given = String(req.headers['x-mboux-key'] || '');
-      if (!key) throw new HttpError(403, 'Incoming mail is not enabled on this server (set INBOUND_KEY).');
-      if (given.length !== key.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(key))) throw new HttpError(401, 'Wrong key.');
-      const b = await readBody(req);
-      const person = (v: unknown): Person | null => {
-        if (typeof v === 'string') {
-          const m = v.match(/^(.*?)<([^>]+)>$/);
-          const email = (m ? m[2] : v).trim().toLowerCase();
-          return email.includes('@') ? { name: m ? m[1].trim().replace(/^"|"$/g, '') : '', email } : null;
-        }
-        if (v && typeof v === 'object' && typeof (v as Person).email === 'string') return { name: String((v as Person).name || ''), email: (v as Person).email.toLowerCase() };
-        return null;
-      };
-      const list = (v: unknown) => (Array.isArray(v) ? v : v ? String(v).split(',') : []).map(person).filter((x): x is Person => !!x);
-      const from = person(b.from);
-      const to = list(b.to);
-      if (!from || !to.length) throw new HttpError(400, 'A message needs "from" and "to".');
-      const r = await store.inbound({
-        from,
-        to,
-        cc: list(b.cc),
-        subject: String(b.subject || '').slice(0, 998),
-        body: String(b.text ?? b.body ?? '').slice(0, 2_000_000),
-        html: b.html ? String(b.html).slice(0, 4_000_000) : undefined,
-        date: b.date ? Date.parse(b.date) : undefined,
-      });
-      deliver(r.deliveries);
-      return send(req, res, 200, { ok: true, delivered: r.delivered });
+      if (!actions.every((a) => a && typeof a === 'object' && ACTION_TYPES.has(a.type))) throw new HttpError(400, 'Unknown change.');
+      svc.apply(userId, actions);
+      broadcast(userId, actions.filter((a) => a.type !== 'replace'), String(b.clientId || ''));
+      return send(req, res, 200, { ok: true, applied: actions.length });
     }
 
     case 'GET /api/events': {
-      const me = requireUser(req, url);
-      const clientId = url.searchParams.get('clientId') || '';
-      res.writeHead(200, {
-        'content-type': 'text/event-stream',
-        'cache-control': 'no-store',
-        connection: 'keep-alive',
-        'x-accel-buffering': 'no',
-      });
+      const userId = requireUser(req, url);
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
       res.write('retry: 3000\n\n');
-      const l: Listener = { clientId, res };
-      const set = listeners.get(me.email) ?? new Set<Listener>();
-      set.add(l);
-      listeners.set(me.email, set);
+      const stop = listen(userId, url.searchParams.get('clientId') || '', res);
       const ping = setInterval(() => res.write(': ping\n\n'), 25_000);
       req.on('close', () => {
         clearInterval(ping);
-        set.delete(l);
-        if (!set.size) listeners.delete(me.email);
+        stop();
       });
       return;
     }
+
+    /* ---------- accounts ---------- */
+    case 'GET /api/accounts': {
+      const userId = requireUser(req, url);
+      const list = store.accountsOf(userId).map((a) => ({
+        ...summary(a),
+        auth: a.config.auth,
+        imap: { ...a.config.imap },
+        smtp: { ...a.config.smtp },
+      }));
+      return send(req, res, 200, { accounts: list });
+    }
   }
+
+  /* ---------- routes with ids in the path ---------- */
+  // GET /api/messages/:id/content — the whole message, downloaded from the mail server the first time.
+  if (req.method === 'GET' && parts[2] === 'messages' && parts[4] === 'content' && parts.length === 5) {
+    const userId = requireUser(req, url);
+    const r = svc.own(userId, parts[3]);
+    if (!r) throw new HttpError(404, 'That message is no longer here.');
+    const c = await svc.worker(r.accountId).content(r);
+    const atts = cache.message(r.id)?.message.attachments ?? r.message.attachments ?? [];
+    return send(req, res, 200, {
+      body: c.text,
+      html: c.html ? rewriteCids(r.id, c.html, atts) : null,
+      attachments: atts.map((a) => ({ ...a, ...(a.id && r.uid != null ? { url: attachmentUrl(r.id, a.id) } : {}) })),
+      references: cache.message(r.id)?.message.references,
+    });
+  }
+
+  // GET /api/messages/:id/source — the original message as an .eml file.
+  if (req.method === 'GET' && parts[2] === 'messages' && parts[4] === 'source' && parts.length === 5) {
+    const userId = requireUser(req, url);
+    const r = svc.own(userId, parts[3]);
+    if (!r) throw new HttpError(404, 'That message is no longer here.');
+    const raw = await svc.worker(r.accountId).source(r);
+    const name = `${(r.message.subject || 'message').replace(/[\\/:*?"<>|\r\n]+/g, ' ').slice(0, 80)}.eml`;
+    res.writeHead(200, { 'content-type': 'message/rfc822', 'content-disposition': contentDisposition('attachment', name), 'cache-control': 'no-store' });
+    return res.end(raw);
+  }
+
+  // GET /api/attachments/:id/:part — signed link (pictures inside messages) or the user's token.
+  if (req.method === 'GET' && parts[2] === 'attachments' && parts.length === 5) {
+    const [id, part] = [parts[3], parts[4]];
+    const sig = url.searchParams.get('sig');
+    let r;
+    if (sig && signedOk(`${id}:${part}`, sig)) r = cache.message(id);
+    else r = svc.own(requireUser(req, url), id);
+    if (!r) throw new HttpError(404, 'That attachment is no longer here.');
+    const a = await svc.worker(r.accountId).attachment(r, part);
+    const safeInline = /^image\/(png|jpe?g|gif|webp|avif|bmp)$/i.test(a.mime) || a.mime === 'application/pdf';
+    const kind = url.searchParams.get('download') === '1' || !safeInline ? 'attachment' : 'inline';
+    res.writeHead(200, {
+      'content-type': a.mime,
+      'content-length': a.data.length,
+      'content-disposition': contentDisposition(kind, a.name),
+      'cache-control': 'private, max-age=86400',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
+    });
+    return res.end(a.data);
+  }
+
+  // POST /api/folders/:id/more — older messages than are cached, for "Load more".
+  if (req.method === 'POST' && parts[2] === 'folders' && parts[4] === 'more' && parts.length === 5) {
+    const userId = requireUser(req, url);
+    const id = parts[3];
+    const custom = id.startsWith('f:') ? cache.folderByLocalAny(id) : null;
+    const accounts = custom ? [ownAccount(userId, custom.accountId)] : store.accountsOf(userId);
+    const added = await Promise.all(accounts.map((a) => svc.worker(a.id).loadOlder(id).catch(() => 0)));
+    return send(req, res, 200, { added: added.reduce((x, y) => x + y, 0) });
+  }
+
+  // PATCH /api/accounts/:id — rename it, or give it a new password or server settings.
+  if (req.method === 'PATCH' && parts[2] === 'accounts' && parts.length === 4) {
+    const userId = requireUser(req, url);
+    const a = ownAccount(userId, parts[3]);
+    const b = await readBody(req);
+    const patch: { name?: string; config?: AccountConfig; secret?: { password?: string; refreshToken?: string } } = {};
+    if (typeof b.name === 'string' && b.name.trim()) patch.name = b.name.trim().slice(0, 80);
+    if (a.config.auth === 'password' && (b.password || b.imap || b.smtp)) {
+      const config: AccountConfig = {
+        ...a.config,
+        ...(b.imap ? { imap: settingsFrom(b.imap, a.email) } : {}),
+        ...(b.smtp ? { smtp: settingsFrom(b.smtp, a.email) } : {}),
+      };
+      const password = b.password ? String(b.password) : store.secret(a.id).password || '';
+      try {
+        await verifyImap(config.imap, { password });
+        await verifySmtp(config.smtp, { password });
+      } catch (e) {
+        throw new HttpError(e instanceof AuthProblem ? 401 : 502, (e as Error).message);
+      }
+      patch.config = config;
+      patch.secret = { ...store.secret(a.id), password };
+    }
+    store.updateAccount(a.id, patch);
+    if (patch.config) {
+      await svc.stopAccount(a.id);
+      store.setStatus(a.id, 'connecting', null);
+      svc.startAccount(a.id);
+    }
+    afterAccountChange(userId);
+    return send(req, res, 200, { account: summary(store.account(a.id)!) });
+  }
+
+  // POST /api/accounts/:id/reconnect — try again now instead of waiting.
+  if (req.method === 'POST' && parts[2] === 'accounts' && parts[4] === 'reconnect' && parts.length === 5) {
+    const userId = requireUser(req, url);
+    const a = ownAccount(userId, parts[3]);
+    svc.startAccount(a.id);
+    return send(req, res, 200, { ok: true });
+  }
+
+  // DELETE /api/accounts/:id — disconnect it and forget its cached mail (nothing is deleted on the mail server).
+  if (req.method === 'DELETE' && parts[2] === 'accounts' && parts.length === 4) {
+    const userId = requireUser(req, url);
+    const a = ownAccount(userId, parts[3]);
+    await svc.stopAccount(a.id);
+    forgetAccessToken(a.id);
+    const ids = cache.allOf(a.id).map((m) => m.id);
+    const folders = cache.folders(a.id).filter((f) => !f.special).map(clientFolder);
+    store.removeAccount(a.id);
+    const actions: Action[] = [{ type: 'destroy', ids }, ...folders.map((f) => ({ type: 'deleteFolder' as const, id: f.id }))];
+    broadcast(userId, actions);
+    afterAccountChange(userId);
+    const left = store.accountsOf(userId).length;
+    if (!left) {
+      // The last account was the way in, so this also signs the person out everywhere.
+      db.run('DELETE FROM sessions WHERE user_id = ?', userId);
+      store.deleteUserIfEmpty(userId);
+    }
+    return send(req, res, 200, { ok: true, signedOut: !left });
+  }
+
+  // GET /api/oauth/:provider/start — off to Google or Microsoft to sign in.
+  if (req.method === 'GET' && parts[2] === 'oauth' && parts[4] === 'start' && parts.length === 5) {
+    const p = parts[3];
+    if (!isOAuthProvider(p)) throw new HttpError(404, 'Not found.');
+    if (!oauthConfigured(p)) return redirect(res, `/#signin-error=${encodeURIComponent(`${p === 'google' ? 'Google' : 'Microsoft'} sign-in is not set up on this server yet.`)}`);
+    const userId = optionalUser(req, url) ?? undefined;
+    return redirect(res, startUrl(p, { userId, loginHint: url.searchParams.get('hint') || undefined }));
+  }
+
+  // GET /api/oauth/:provider/callback — back from the provider with a code.
+  if (req.method === 'GET' && parts[2] === 'oauth' && parts[4] === 'callback' && parts.length === 5) {
+    const p = parts[3] as OAuthProvider;
+    const fail = (msg: string) => redirect(res, `/#signin-error=${encodeURIComponent(msg)}`);
+    if (!isOAuthProvider(p)) throw new HttpError(404, 'Not found.');
+    if (url.searchParams.get('error')) return fail(url.searchParams.get('error_description') || 'Sign-in was cancelled.');
+    const pending = takePending(String(url.searchParams.get('state') || ''));
+    if (!pending || pending.provider !== p) return fail('That sign-in took too long or was already used. Please try again.');
+    try {
+      const t = await exchangeCode(p, String(url.searchParams.get('code') || ''), pending.verifier);
+      if (!t.email) return fail("The provider didn't say which email address you signed in with.");
+      const config = presetConfig(PRESETS[p], t.email);
+      await verifyImap(config.imap, { accessToken: t.accessToken });
+      const existing = store.accountByEmail(t.email);
+      const refreshToken = t.refreshToken ?? (existing ? store.secret(existing.id).refreshToken : undefined);
+      if (!refreshToken) return fail('The provider did not allow offline access. Please try again and accept all permissions.');
+      const r = saveAccount({ currentUser: pending.userId ?? null, email: t.email, name: t.name || t.email.split('@')[0], provider: p, config, secret: { refreshToken } });
+      rememberAccessToken(r.account.id, t.accessToken, t.expiresAt);
+      afterAccountChange(r.userId);
+      if (pending.userId) return redirect(res, '/#account-added');
+      const code = crypto.randomBytes(24).toString('base64url');
+      signinCodes.set(code, { userId: r.userId, at: Date.now() });
+      return redirect(res, `/#signin=${code}`);
+    } catch (e) {
+      const msg = e instanceof HttpError ? e.message : (e as Error).message || 'Sign-in failed.';
+      return fail(/IMAP|incoming/i.test(msg) || e instanceof AuthProblem ? `Signed in, but the mailbox refused the connection. Make sure IMAP is turned on for this account. (${msg})` : msg);
+    }
+  }
+
   throw new HttpError(404, 'Not found.');
 }
 
@@ -300,22 +515,29 @@ const server = http.createServer(async (req, res) => {
       await staticFile(req, res, url);
     } else throw new HttpError(405, 'Method not allowed.');
   } catch (err) {
-    const status = err instanceof HttpError ? err.status : 500;
+    const known = err instanceof HttpError;
+    const status = known ? err.status : 500;
     if (status === 500) console.error(err);
-    if (!res.headersSent) send(req, res, status, { error: err instanceof HttpError ? err.message : 'Something went wrong.' });
+    // Errors from the mail server (not our bugs) are worth showing as they are.
+    const message = known ? err.message : (err as Error)?.message && !(err instanceof TypeError) ? (err as Error).message : 'Something went wrong.';
+    if (!res.headersSent) send(req, res, known ? status : 502, { error: message });
     else res.end();
   }
 });
 
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
-server.requestTimeout = 30_000;
+server.requestTimeout = 180_000;
 
+svc.startAll();
+outbox.start();
 server.listen(PORT, HOST, () => console.log(`Mboux Mail server on http://localhost:${PORT}`));
 
 async function shutdown() {
   server.close();
-  await store.flush();
+  outbox.stop();
+  await Promise.race([svc.stopAll(), new Promise((r) => setTimeout(r, 3000))]);
+  db.close();
   process.exit(0);
 }
 process.on('SIGINT', shutdown);

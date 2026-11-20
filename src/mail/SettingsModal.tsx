@@ -16,7 +16,8 @@ import {
   Ellipsis,
   ArrowUpRight,
 } from '../Icons';
-import type { Folder, Message, Person, Profile, Settings } from './types';
+import type { AccountSummary, Folder, Message, Person, Profile, Settings } from './types';
+import AccountsSection from './Accounts';
 import { BlockedTab, ForwardingTab, RulesTab } from './SettingsExtras';
 import { MAIL_DOMAIN } from './Profile';
 import { parseMailFile } from './importMail';
@@ -65,8 +66,13 @@ interface Props {
   onChange: (patch: Partial<Settings>) => void;
   onProfile: (patch: Partial<Profile>) => void;
   onRemoveVip: (email: string) => void;
-  onReset: () => void;
+  /* Sample mail only: put the sample messages back. */
+  onReset?: () => void;
   onSignOut: () => void;
+  /* Signed in with real mailboxes. */
+  token?: string;
+  accounts?: AccountSummary[];
+  onAddAccount?: () => void;
   onOpenProfile: () => void;
   onOpenCleanup: () => void;
   onImport: (messages: Message[], folder: string, newFolderName?: string) => void;
@@ -99,7 +105,7 @@ export default function SettingsModal(p: Props) {
             <IClose size={18} />
           </button>
           <ul>
-            {SECTIONS.map(([id, name, icon]) => (
+            {SECTIONS.filter(([id]) => !(p.token && id === 'forwarding')).map(([id, name, icon]) => (
               <li key={id}>
                 <button className={sec === id ? 'on' : ''} onClick={() => setSec(id)} aria-current={sec === id}>
                   <span className="is-icon">{icon}</span>
@@ -112,7 +118,22 @@ export default function SettingsModal(p: Props) {
         <section className="is-content" key={sec}>
           <h2>{title}</h2>
           <div className="is-body">
-            {sec === 'account' && <AccountSection {...p} />}
+            {sec === 'account' &&
+              (p.token ? (
+                <AccountsSection
+                  token={p.token}
+                  me={p.account}
+                  accounts={p.accounts ?? []}
+                  settings={p.settings}
+                  fromOptions={p.fromOptions}
+                  onChange={p.onChange}
+                  onAddAccount={() => p.onAddAccount?.()}
+                  onSignedOut={p.onSignOut}
+                  onToast={p.onToast}
+                />
+              ) : (
+                <AccountSection {...p} />
+              ))}
 
             {sec === 'categories' && (
               <>
@@ -170,6 +191,8 @@ export default function SettingsModal(p: Props) {
                     <option value="archive">Archive</option>
                   </select>
                 </Row>
+{!p.token && (
+                  <>
                 <Row label="Permanently delete messages in Bin">
                   <select value={s.binDays} onChange={(e) => p.onChange({ binDays: Number(e.target.value) as Settings['binDays'] })}>
                     <option value={0}>Never</option>
@@ -184,6 +207,8 @@ export default function SettingsModal(p: Props) {
                     <option value={30}>After 30 days</option>
                   </select>
                 </Row>
+                  </>
+                )}
                 <div className="is-block">
                   <div className="is-label">VIPs</div>
                   {p.vips.length === 0 ? (
@@ -364,7 +389,9 @@ function AccountSection(p: Props) {
                 },
                 { label: 'Account Settings…', onSelect: p.onOpenProfile },
                 { separator: true },
-                { label: 'Reset Sample Mail…', onSelect: () => window.confirm('Reset this mailbox to the sample messages?') && p.onReset() },
+                ...(p.onReset
+                  ? [{ label: 'Reset Sample Mail…', onSelect: () => window.confirm('Reset this mailbox to the sample messages?') && p.onReset?.() }]
+                  : []),
                 { label: 'Sign Out', danger: true, onSelect: p.onSignOut },
               ],
               'right',

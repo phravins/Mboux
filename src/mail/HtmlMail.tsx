@@ -44,7 +44,7 @@ function safePage(html: string, loadRemote: boolean): string {
   const head = doc.head;
   const csp = doc.createElement('meta');
   csp.setAttribute('http-equiv', 'Content-Security-Policy');
-  csp.setAttribute('content', `default-src 'none'; style-src 'unsafe-inline' ${loadRemote ? 'https: http:' : ''}; img-src data: blob: ${loadRemote ? 'https: http:' : ''}; font-src data: ${loadRemote ? 'https:' : ''}; media-src data: ${loadRemote ? 'https:' : ''}`);
+  csp.setAttribute('content', `default-src 'none'; style-src 'unsafe-inline' ${loadRemote ? 'https: http:' : ''}; img-src data: blob: 'self' ${loadRemote ? 'https: http:' : ''}; font-src data: ${loadRemote ? 'https:' : ''}; media-src data: ${loadRemote ? 'https:' : ''}`);
   head.prepend(csp);
   const base = doc.createElement('base');
   base.setAttribute('target', '_blank');

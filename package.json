@@ -7,17 +7,21 @@
     "build": "tsc --noEmit && vite build && tsc -p server",
     "build:web": "tsc --noEmit && vite build",
     "build:server": "tsc -p server",
-    "start": "node server/dist/server/src/index.js",
-    "test:server": "node server/test/smoke.mjs"
+    "start": "node --disable-warning=ExperimentalWarning server/dist/server/src/index.js",
+    "test:unit": "tsc -p server && node --test server/test/unit.mjs",
+    "test:server": "node --disable-warning=ExperimentalWarning server/test/smoke.mjs"
   },
   "dependencies": {
     "@fontsource/inter": "^5.0.20",
+    "imapflow": "^1.7.8",
+    "mailparser": "^3.14.5",
     "nodemailer": "^6.9.16",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
-    "@types/node": "^22.10.0",
+    "@types/mailparser": "^3.9.0",
+    "@types/node": "^22.20.5",
     "@types/nodemailer": "^6.4.17",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",

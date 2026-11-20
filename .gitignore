@@ -6,3 +6,6 @@ build/
 *.log
 .DS_Store
 Thumbs.db
+
+# Mboux server data: mail cache, sessions, encrypted account secrets and secret.key
+server/data/

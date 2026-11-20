@@ -74,6 +74,10 @@ interface Props {
   me: Person;
   myPhoto: string | null;
   showCategories: boolean;
+  /* Shown after the last message (for example "Load Older Messages" or "Search on Server"). */
+  footer?: React.ReactNode;
+  /* A problem with one of the connected accounts, shown above the list. */
+  banner?: React.ReactNode;
 }
 
 const SYNC_LABEL: Record<SyncStatus, string> = {
@@ -247,11 +251,13 @@ export default function MessageList(p: Props) {
         </div>
       )}
 
+      {p.banner}
       <div className="list-scroll" role="listbox" aria-multiselectable="true" aria-label="Messages">
         {p.messages.length === 0 ? (
           <div className="list-empty">
             <div className="list-empty-title">{searching ? 'No Results' : 'No Messages'}</div>
             {searching && <div className="list-empty-sub">Try another word, or search all mailboxes.</div>}
+            {p.footer}
           </div>
         ) : (
           groups.map((g) => (
@@ -263,6 +269,7 @@ export default function MessageList(p: Props) {
             </div>
           ))
         )}
+        {p.messages.length > 0 && p.footer}
       </div>
 
       {p.editMode && p.isPhone && (

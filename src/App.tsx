@@ -1,19 +1,41 @@
 import { useEffect, useState } from 'react';
 import Landing from './landing/Landing';
-import SignIn from './auth/SignIn';
+import SignIn, { type SignedIn } from './auth/SignIn';
 import MailApp from './mail/MailApp';
 import { loadSession, saveSession, clearSession, Session } from './auth/session';
-import { serverAvailable, signInRemote, signOutRemote } from './api';
+import { redeemSignInCode, serverHealth, signOutRemote } from './api';
+
+/* What Google or Microsoft sent the browser back with (see /api/oauth/…/callback). */
+function readReturn(): { code?: string; error?: string; added?: boolean } {
+  const h = window.location.hash;
+  const clear = () => history.replaceState(null, '', window.location.pathname + window.location.search);
+  if (h.startsWith('#signin=')) {
+    clear();
+    return { code: decodeURIComponent(h.slice(8)) };
+  }
+  if (h.startsWith('#signin-error=')) {
+    clear();
+    return { error: decodeURIComponent(h.slice(14)) };
+  }
+  if (h === '#account-added') {
+    clear();
+    return { added: true };
+  }
+  return {};
+}
 
 export default function App() {
+  const [ret] = useState(readReturn);
   const [session, setSession] = useState<Session | null>(() => {
+    if (ret.code) return null; // swapped for a session below
     const saved = loadSession();
     if (saved) return saved;
-    // "#demo" opens the mail app straight away with a sample account (not remembered).
+    // "#demo" opens the mail app straight away with sample mail kept in this browser (not remembered).
     if (window.location.hash === '#demo') return { name: 'Alex Parker', email: 'alex.parker@example.com' };
     return null;
   });
-  const [signingIn, setSigningIn] = useState(false);
+  const [signingIn, setSigningIn] = useState(!!ret.error);
+  const [signInError, setSignInError] = useState(ret.error);
   const [leaving, setLeaving] = useState(false);
 
   useEffect(() => {
@@ -21,7 +43,7 @@ export default function App() {
   }, [session]);
 
   useEffect(() => {
-    void serverAvailable(); // find the server early so signing in feels instant
+    void serverHealth(); // find the server early so signing in feels instant
   }, []);
 
   const finish = (s: Session) => {
@@ -33,22 +55,22 @@ export default function App() {
       setSession(s);
     }, 380);
   };
+  const signedIn = (r: SignedIn) => finish({ email: r.me.email, name: r.me.name, token: r.token });
 
-  const onSubmit = async (d: { email: string; password: string; name: string; create: boolean }) => {
-    if (await serverAvailable()) {
-      try {
-        const r = await signInRemote(d.email, d.password, d.name, d.create);
-        finish({ email: r.email, name: r.name, token: r.token });
-        return null;
-      } catch (e) {
-        return (e as Error).message;
-      }
-    }
-    // No server running (for example a plain static host): keep mail in this browser.
-    await new Promise((r) => window.setTimeout(r, 700));
-    finish({ email: d.email, name: d.name });
-    return null;
-  };
+  // Back from Google or Microsoft with a one-time code.
+  useEffect(() => {
+    if (!ret.code) return;
+    redeemSignInCode(ret.code)
+      .then((r) => {
+        const s = { email: r.me.email, name: r.me.name, token: r.token };
+        saveSession(s);
+        setSession(s);
+      })
+      .catch((e) => {
+        setSignInError((e as Error).message);
+        setSigningIn(true);
+      });
+  }, [ret.code]);
 
   const onSignOut = () => {
     if (session?.token) void signOutRemote(session.token);
@@ -65,12 +87,27 @@ export default function App() {
     setSession(s);
   };
 
-  if (session) return <MailApp session={session} onSignOut={onSignOut} onRename={onRename} />;
+  if (session) return <MailApp session={session} onSignOut={onSignOut} onRename={onRename} notice={ret.added ? 'Mail account added' : undefined} />;
 
   return (
     <>
       <Landing onSignIn={() => setSigningIn(true)} dimmed={signingIn} />
-      {signingIn && <SignIn closing={leaving} onCancel={() => setSigningIn(false)} onSubmit={onSubmit} />}
+      {signingIn && (
+        <SignIn
+          closing={leaving}
+          initialError={signInError}
+          onCancel={() => {
+            setSigningIn(false);
+            setSignInError(undefined);
+          }}
+          onSignedIn={signedIn}
+          onDemo={() => {
+            history.replaceState(null, '', '#demo');
+            setSigningIn(false);
+            setSession({ name: 'Alex Parker', email: 'alex.parker@example.com' });
+          }}
+        />
+      )}
     </>
   );
 }

@@ -1,22 +1,25 @@
-// Starts the Mboux server on a spare port with a throwaway data folder, checks the API, then stops it.
-import { spawn } from 'node:child_process';
+// End-to-end test against a real IMAP/SMTP server (GreenMail in Docker).
+// Starts GreenMail unless something already listens on 3143, starts Mboux with a throwaway data folder,
+// connects an account, and checks mail in both directions through the API and directly over IMAP.
+import { spawn, execFileSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
+import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { ImapFlow } from 'imapflow';
+import nodemailer from 'nodemailer';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const app = path.resolve(here, '../..');
 const dataDir = path.join(here, '.smoke-data');
 rmSync(dataDir, { recursive: true, force: true });
 const PORT = 8799;
-const base = `http://localhost:${PORT}`;
-
-const server = spawn(process.execPath, [path.join(app, 'server/dist/server/src/index.js')], {
-  env: { ...process.env, PORT: String(PORT), DATA_DIR: dataDir, HOST: '127.0.0.1', INBOUND_KEY: 'test-key-123', SMTP_URL: '' },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-let errors = '';
-server.stderr.on('data', (d) => (errors += d));
+const base = `http://127.0.0.1:${PORT}`;
+const MAIL_HOST = process.env.GREENMAIL_HOST || '127.0.0.1';
+const IMAP = { host: MAIL_HOST, port: 3143, security: 'none' };
+const SMTP = { host: MAIL_HOST, port: 3025, security: 'none' };
+const ALICE = 'alice@test.example';
+const BOB = 'bob@test.example';
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
@@ -24,6 +27,83 @@ const check = (name, ok, extra = '') => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${extra ? '  ' + extra : ''}`);
   if (!ok) failed++;
 };
+
+const portOpen = (port) =>
+  new Promise((res) => {
+    const s = net.connect(port, MAIL_HOST);
+    s.once('connect', () => (s.destroy(), res(true)));
+    s.once('error', () => res(false));
+  });
+
+/* ---------- GreenMail ---------- */
+let startedGreenmail = false;
+if (!(await portOpen(3143))) {
+  console.log('Starting GreenMail…');
+  execFileSync('docker', ['rm', '-f', 'mboux-smoke-greenmail'], { stdio: 'ignore' });
+  execFileSync('docker', [
+    'run', '-d', '--name', 'mboux-smoke-greenmail', '-p', '3025:3025', '-p', '3143:3143',
+    '-e', `GREENMAIL_OPTS=-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=alice:pw@test.example,bob:pw@test.example -Dgreenmail.users.login=email`,
+    'greenmail/standalone:2.1.3',
+  ], { stdio: 'ignore' });
+  startedGreenmail = true;
+  for (let i = 0; i < 60 && !(await portOpen(3143)); i++) await wait(500);
+  await wait(1500);
+}
+
+/* ---------- direct IMAP access, to check what really happened on the server ---------- */
+async function imap(user, fn) {
+  const c = new ImapFlow({ host: MAIL_HOST, port: 3143, secure: false, doSTARTTLS: false, auth: { user, pass: 'pw' }, logger: false });
+  await c.connect();
+  try {
+    return await fn(c);
+  } finally {
+    // GreenMail keeps a listener for the last selected folder after logout and crashes when that folder is
+    // later deleted; leaving it on INBOX avoids that.
+    await c.mailboxOpen('INBOX').catch(() => undefined);
+    await c.logout().catch(() => c.close());
+  }
+}
+const inFolder = (user, folder, q = {}) =>
+  imap(user, async (c) => {
+    const lock = await c.getMailboxLock(folder).catch(() => null);
+    if (!lock) return [];
+    try {
+      const out = [];
+      for await (const m of c.fetch(q.all ? '1:*' : { all: true }, { envelope: true, flags: true, uid: true, source: !!q.source })) out.push(m);
+      return out;
+    } catch {
+      return [];
+    } finally {
+      lock.release();
+    }
+  });
+const smtpSend = (from, to, subject, text, extra = {}) =>
+  nodemailer.createTransport({ host: MAIL_HOST, port: 3025, secure: false, ignoreTLS: true, auth: { user: from, pass: 'pw' } }).sendMail({ from, to, subject, text, ...extra });
+
+/* ---------- Mboux ---------- */
+let server;
+let errors = '';
+function startServer() {
+  server = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(app, 'server/dist/server/src/index.js')], {
+    env: { ...process.env, PORT: String(PORT), DATA_DIR: dataDir, HOST: '127.0.0.1', MBOUX_SECRET: 'smoke-test-secret', SYNC_POLL_SECONDS: '5' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  server.stderr.on('data', (d) => (errors += d));
+  server.stdout.on('data', (d) => process.env.SMOKE_VERBOSE && process.stdout.write(d));
+}
+async function stopServer() {
+  server.kill('SIGTERM');
+  await new Promise((r) => server.once('exit', r));
+}
+async function ready() {
+  for (let i = 0; i < 60; i++) {
+    try {
+      if ((await fetch(base + '/api/health')).ok) return;
+    } catch {}
+    await wait(150);
+  }
+}
+
 const j = async (method, url, body, token) => {
   const r = await fetch(base + url, {
     method,
@@ -33,174 +113,232 @@ const j = async (method, url, body, token) => {
   return { status: r.status, data: await r.json().catch(() => null) };
 };
 
-try {
-  for (let i = 0; i < 40; i++) {
+/* Live updates: collects every action pushed to this window. */
+function events(token) {
+  const seen = [];
+  const notices = [];
+  const ctrl = new AbortController();
+  void (async () => {
     try {
-      if ((await fetch(base + '/api/health')).ok) break;
+      const r = await fetch(`${base}/api/events?token=${token}&clientId=smoke`, { signal: ctrl.signal });
+      const dec = new TextDecoder();
+      let buf = '';
+      for await (const chunk of r.body) {
+        buf += dec.decode(chunk, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          const ev = block.match(/^event: (.*)$/m)?.[1];
+          const data = block.match(/^data: (.*)$/m)?.[1];
+          if (ev === 'actions' && data) seen.push(...JSON.parse(data).actions);
+          if (ev === 'notice' && data) notices.push(JSON.parse(data).text);
+        }
+      }
     } catch {}
-    await wait(150);
+  })();
+  return {
+    seen,
+    notices,
+    close: () => ctrl.abort(),
+    async until(pred, ms = 15000) {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        const hit = seen.find(pred);
+        if (hit) return hit;
+        await wait(100);
+      }
+      return null;
+    },
+  };
+}
+const until = async (fn, ms = 15000) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = await fn();
+    if (v) return v;
+    await wait(300);
   }
+  return null;
+};
+
+try {
+  startServer();
+  await ready();
   const health = await j('GET', '/api/health');
   check('server answers', health.status === 200 && health.data.ok);
+  check('reports OAuth as not set up', health.data.oauth.google === false && health.data.oauth.microsoft === false);
 
-  const signup = await j('POST', '/api/session', { email: 'Sam@Test.example', password: 'secret1', name: 'Sam Test', create: true });
-  check('create account', signup.status === 200 && signup.data.token && signup.data.name === 'Sam Test');
-  const dupe = await j('POST', '/api/session', { email: 'sam@test.example', password: 'secret1', create: true });
-  check('refuses a second account with the same email', dupe.status === 409);
-  const wrong = await j('POST', '/api/session', { email: 'sam@test.example', password: 'nope' });
-  check('refuses a wrong password', wrong.status === 401, wrong.data?.error);
-  const signin = await j('POST', '/api/session', { email: 'sam@test.example', password: 'secret1' });
-  check('signs in with the right password', signin.status === 200);
-  const token = signin.data.token;
+  const manual = { provider: 'other', email: ALICE, imap: IMAP, smtp: SMTP, name: 'Alice' };
+  const wrong = await j('POST', '/api/connect', { ...manual, password: 'nope' });
+  check('refuses a wrong password', wrong.status === 401, wrong.data?.error?.slice(0, 80));
+  const conn = await j('POST', '/api/connect', { ...manual, password: 'pw' });
+  check('connects with the right password', conn.status === 200 && !!conn.data.token, conn.data?.error);
+  const token = conn.data.token;
+  const ev = events(token);
 
   const noAuth = await j('GET', '/api/mailbox');
   check('mailbox needs sign-in', noAuth.status === 401);
-  const mb = await j('GET', '/api/mailbox', null, token);
-  const inbox = mb.data.state.messages.filter((m) => m.folder === 'inbox');
-  check('loads a mailbox', mb.status === 200 && inbox.length > 5, `${mb.data.state.messages.length} messages`);
 
-  const ids = inbox.slice(0, 2).map((m) => m.id);
-  const act = await j('POST', '/api/actions', { clientId: 't', actions: [{ type: 'move', ids, folder: 'trash' }, { type: 'settings', patch: { layout: 'list' } }] }, token);
-  check('applies changes', act.status === 200 && act.data.applied === 2);
-  const bad = await j('POST', '/api/actions', { actions: [{ type: 'hack' }] }, token);
-  check('rejects unknown changes', bad.status === 400);
+  // Let the first sync finish.
+  const online = await until(async () => (await j('GET', '/api/mailbox', null, token)).data.state.accounts[0]?.status === 'online');
+  check('account comes online', !!online);
 
-  const bin = await j('GET', '/api/messages?box=trash&limit=1', null, token);
-  check('pages a mailbox', bin.data.total === 2 && bin.data.items.length === 1, `total ${bin.data.total}`);
-  const search = await j('GET', '/api/messages?box=inbox&q=lisbon', null, token);
-  check('searches on the server', search.data.total >= 1, `${search.data.total} match`);
-  const again = await j('GET', '/api/mailbox', null, token);
-  check('changes are kept', again.data.state.settings.layout === 'list');
+  // Incoming mail (IMAP IDLE).
+  const subject = `Hello ${Date.now()}`;
+  await smtpSend(BOB, ALICE, subject, 'First line\nSecond line', { messageId: '<orig-1@test.example>' });
+  const arrived = await ev.until((a) => a.type === 'upsert' && a.message.subject === subject);
+  check('new mail appears live', !!arrived);
+  const msg = arrived?.message;
+  check('in the Inbox, from Bob, unread', msg?.folder === 'inbox' && msg?.from.email === BOB && msg?.read === false);
 
-  // Profile: a name change reaches the account.
-  await j('POST', '/api/actions', { clientId: 't', actions: [{ type: 'profile', patch: { firstName: 'Samantha', lastName: 'Test', plan: '200' } }] }, token);
-  const prof = await j('GET', '/api/mailbox', null, token);
-  check('saves the profile', prof.data.state.profile.plan === '200' && prof.data.state.profile.firstName === 'Samantha');
-  const second = await j('POST', '/api/session', { email: 'sam@test.example', password: 'secret1' });
-  check('account name follows the profile', second.data.name === 'Samantha Test', second.data.name);
+  const content = await j('GET', `/api/messages/${msg.id}/content`, null, token);
+  check('full message loads', content.status === 200 && /Second line/.test(content.data.body));
 
-  // Devices: list browsers and sign one out.
-  const sess = await j('GET', '/api/sessions', null, token);
-  check('lists signed-in browsers', sess.status === 200 && sess.data.sessions.length >= 3 && sess.data.sessions[0].current, `${sess.data.sessions.length} browsers`);
-  const other = sess.data.sessions.find((s) => !s.current);
-  const end1 = await j('DELETE', `/api/sessions?id=${other.id}`, null, token);
-  check('signs out one other browser', end1.data.ended === 1);
+  // Read and flag go back to the server.
+  await j('POST', '/api/actions', { clientId: 'smoke', actions: [{ type: 'read', ids: [msg.id], read: true }, { type: 'flag', ids: [msg.id], flag: 'red' }] }, token);
+  const flags = await until(async () => {
+    const [m] = (await inFolder(ALICE, 'INBOX')).filter((x) => x.envelope.subject === subject);
+    return m && m.flags.has('\\Seen') && m.flags.has('\\Flagged') ? m.flags : null;
+  });
+  check('read and flag saved on the server', !!flags);
 
-  // Password change: wrong current password refused, right one accepted, others signed out.
-  const badPw = await j('POST', '/api/password', { current: 'nope', next: 'longer-secret-9' }, token);
-  check('refuses password change with the wrong current password', badPw.status === 401);
-  const shortPw = await j('POST', '/api/password', { current: 'secret1', next: 'short' }, token);
-  check('refuses a too-short new password', shortPw.status === 400);
-  const goodPw = await j('POST', '/api/password', { current: 'secret1', next: 'longer-secret-9' }, token);
-  check('changes the password', goodPw.status === 200);
-  const oldPw = await j('POST', '/api/session', { email: 'sam@test.example', password: 'secret1' });
-  check('old password no longer works', oldPw.status === 401);
-  const secondGone = await j('GET', '/api/mailbox', null, second.data.token);
-  check('other browsers are signed out after a password change', secondGone.status === 401);
-  const stillIn = await j('GET', '/api/mailbox', null, token);
-  check('this browser stays signed in', stillIn.status === 200);
+  // Folders.
+  await j('POST', '/api/actions', { clientId: 'smoke', actions: [{ type: 'addFolder', folder: { id: 'f:smoke1', name: 'Projects' } }] }, token);
+  const made = await until(() => imap(ALICE, async (c) => (await c.list()).some((f) => f.path === 'Projects')));
+  check('folder created on the server', !!made);
+  await wait(500);
+  await j('POST', '/api/actions', { clientId: 'smoke', actions: [{ type: 'move', ids: [msg.id], folder: 'f:smoke1' }] }, token);
+  const moved = await until(async () => (await inFolder(ALICE, 'Projects')).some((x) => x.envelope.subject === subject));
+  check('message moved on the server', !!moved);
+  const still = await j('GET', '/api/mailbox', null, token);
+  check('moved message keeps its id', still.data.state.messages.some((m) => m.id === msg.id && m.folder === 'f:smoke1'));
 
-  // Live updates: a second window hears about changes made in the first.
-  const ctl = new AbortController();
-  const es = await fetch(`${base}/api/events?token=${encodeURIComponent(token)}&clientId=other`, { signal: ctl.signal });
-  const reader = es.body.getReader();
-  await j('POST', '/api/actions', { clientId: 't', actions: [{ type: 'read', ids, read: true }] }, token);
-  let heard = '';
-  const deadline = Date.now() + 2000;
-  while (Date.now() < deadline && !heard.includes('event: actions')) {
-    const { value, done } = await Promise.race([reader.read(), wait(2000).then(() => ({ done: true }))]);
-    if (done) break;
-    heard += new TextDecoder().decode(value);
-  }
-  ctl.abort();
-  check('pushes live updates to other windows', heard.includes('event: actions'));
-
-  // Mail between two Mboux accounts.
-  const bob = await j('POST', '/api/session', { email: 'bob@mboux.example', password: 'bobpass1', name: 'Bob Stone', create: true });
-  const bobToken = bob.data.token;
-  await j('GET', '/api/mailbox', null, bobToken);
-  const bobCtl = new AbortController();
-  const bobEvents = await fetch(`${base}/api/events?token=${encodeURIComponent(bobToken)}&clientId=bobwin`, { signal: bobCtl.signal });
-  const bobReader = bobEvents.body.getReader();
-  const sentMsg = {
-    id: 'sent-1',
+  // Sending, with an attachment and as a reply.
+  const up = await fetch(`${base}/api/uploads?name=${encodeURIComponent('notes.txt')}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'text/plain' },
+    body: 'attached text',
+  }).then((r) => r.json());
+  check('upload stored', !!up.id && up.size === 13);
+  const reply = {
+    id: 'smoke-reply-1',
     folder: 'sent',
-    from: { name: 'Samantha Test', email: 'sam@test.example' },
-    to: [{ name: 'Bob', email: 'bob@mboux.example' }, { name: 'Outside', email: 'friend@elsewhere.example' }],
+    from: { email: ALICE, name: 'Alice' },
+    to: [{ email: BOB, name: 'Bob' }],
     cc: [],
-    subject: 'Hello Bob',
-    body: 'Lunch on Friday?',
+    subject: `Re: ${subject}`,
+    body: 'Thanks Bob!\n\n> First line',
     date: Date.now(),
     read: true,
     flag: null,
+    attachments: [{ name: 'notes.txt', size: 13, source: { kind: 'upload', id: up.id } }],
+    replyOf: { id: msg.id, kind: 'reply' },
   };
-  const sendRes = await j('POST', '/api/actions', { clientId: 't', actions: [{ type: 'upsert', message: sentMsg }] }, token);
-  check('sending to another Mboux account delivers it', sendRes.status === 200 && sendRes.data.delivered >= 1);
-  let bobHeard = '';
-  const bobDeadline = Date.now() + 2000;
-  while (Date.now() < bobDeadline && !bobHeard.includes('Hello Bob')) {
-    const { value, done } = await Promise.race([bobReader.read(), wait(2000).then(() => ({ done: true }))]);
-    if (done) break;
-    bobHeard += new TextDecoder().decode(value);
-  }
-  bobCtl.abort();
-  check('the recipient’s open window gets it straight away', bobHeard.includes('Hello Bob'));
-  const bobBox = await j('GET', '/api/mailbox', null, bobToken);
-  const got = bobBox.data.state.messages.find((m) => m.subject === 'Hello Bob');
-  check('it lands in the recipient’s Inbox, unread', !!got && got.folder === 'inbox' && got.read === false);
-  await wait(300);
-  const samBox = await j('GET', '/api/mailbox', null, token);
-  const samCopy = samBox.data.state.messages.find((m) => m.id === 'sent-1');
-  check('outside addresses are reported when no mail server is set up', !!samCopy && /^Not sent/.test(samCopy.delivery || ''), samCopy?.delivery);
+  await j('POST', '/api/actions', { clientId: 'smoke', actions: [{ type: 'upsert', message: reply }] }, token);
+  const sent = await ev.until((a) => a.type === 'mark' && a.id === reply.id && /^Sent/.test(a.patch?.delivery || ''));
+  check('send reports "Sent"', !!sent, ev.seen.filter((a) => a.id === reply.id).map((a) => a.patch?.delivery).join(' | '));
+  const got = await until(async () => (await inFolder(BOB, 'INBOX', { source: true })).find((x) => x.envelope.subject === `Re: ${subject}`));
+  const raw = got?.source?.toString() || '';
+  check('Bob receives the reply', !!got);
+  check('reply is threaded (In-Reply-To)', /In-Reply-To:\s*<orig-1@test\.example>/i.test(raw));
+  check('reply carries the attachment', /filename="?notes\.txt/i.test(raw));
+  const copy = await until(async () => (await inFolder(ALICE, 'Sent')).some((x) => x.envelope.subject === `Re: ${subject}`));
+  check('a copy is saved in Sent', !!copy);
+  const answered = await until(async () => (await inFolder(ALICE, 'Projects')).find((x) => x.flags.has('\\Answered')));
+  check('original is marked answered', !!answered);
 
-  // Aliases deliver to the account.
-  await j('POST', '/api/actions', { clientId: 'b', actions: [{ type: 'profile', patch: { aliases: [{ id: 'a1', address: 'bob.shop@mboux.example', label: 'Shop', color: '#007aff', enabled: true }] } }] }, bobToken);
-  await j('POST', '/api/actions', { clientId: 't', actions: [{ type: 'upsert', message: { ...sentMsg, id: 'sent-2', subject: 'To your alias', to: [{ name: '', email: 'bob.shop@mboux.example' }] } }] }, token);
-  const bobBox2 = await j('GET', '/api/mailbox', null, bobToken);
-  check('mail to an alias reaches the account', bobBox2.data.state.messages.some((m) => m.subject === 'To your alias' && m.folder === 'inbox'));
-  const samBox2 = await j('GET', '/api/mailbox', null, token);
-  check('the sender’s copy says Delivered', samBox2.data.state.messages.find((m) => m.id === 'sent-2')?.delivery === 'Delivered');
+  // Drafts are saved to the server after a pause.
+  const draft = { ...reply, id: 'smoke-draft-1', folder: 'drafts', subject: 'Draft in progress', attachments: [], replyOf: undefined };
+  await j('POST', '/api/actions', { clientId: 'smoke', actions: [{ type: 'upsert', message: draft }] }, token);
+  const savedDraft = await until(async () => (await inFolder(ALICE, 'Drafts')).some((x) => x.envelope.subject === 'Draft in progress'), 15000);
+  check('draft saved in Drafts', !!savedDraft);
+  await j('POST', '/api/actions', { clientId: 'smoke', actions: [{ type: 'upsert', message: { ...draft, subject: 'Draft edited' } }] }, token);
+  const replaced = await until(async () => {
+    const list = await inFolder(ALICE, 'Drafts');
+    return list.length === 1 && list[0].envelope.subject === 'Draft edited';
+  }, 15000);
+  check('edited draft replaces the old copy', !!replaced);
 
-  // Blocked senders go to the Bin.
-  await j('POST', '/api/actions', { clientId: 'b', actions: [{ type: 'profile', patch: { blocked: ['sam@test.example'] } }] }, bobToken);
-  await j('POST', '/api/actions', { clientId: 't', actions: [{ type: 'upsert', message: { ...sentMsg, id: 'sent-3', subject: 'Blocked one', to: [{ name: '', email: 'bob@mboux.example' }] } }] }, token);
-  const bobBox3 = await j('GET', '/api/mailbox', null, bobToken);
-  check('mail from a blocked sender goes to the Bin', bobBox3.data.state.messages.find((m) => m.subject === 'Blocked one')?.folder === 'trash');
+  // A draft written in another mail app, with an attachment, sent from Mboux. The attachment exists only in
+  // the server's Drafts copy, and the app deletes the draft in the same batch as sending.
+  const boundary = 'smoke-b';
+  const rawDraft = [
+    `From: Alice <${ALICE}>`, `To: Bob <${BOB}>`, 'Subject: Plan attached', 'Message-ID: <draft-2@test.example>',
+    'MIME-Version: 1.0', `Content-Type: multipart/mixed; boundary="${boundary}"`, '',
+    `--${boundary}`, 'Content-Type: text/plain; charset=utf-8', '', 'See the plan.', '',
+    `--${boundary}`, 'Content-Type: text/plain; name="plan.txt"', 'Content-Disposition: attachment; filename="plan.txt"', '', 'the plan', '',
+    `--${boundary}--`, '',
+  ].join('\r\n');
+  await imap(ALICE, (c) => c.append('Drafts', rawDraft, ['\\Draft', '\\Seen']));
+  const draft2 = await until(async () => {
+    const m = (await j('GET', '/api/mailbox', null, token)).data.state.messages.find((x) => x.folder === 'drafts' && x.subject === 'Plan attached');
+    return m?.attachments?.find((a) => a.name === 'plan.txt' && a.id) ? m : null;
+  }, 20000);
+  check('draft from another app syncs with its attachment', !!draft2);
+  const part = draft2?.attachments.find((a) => a.name === 'plan.txt');
+  const sendDraft = {
+    ...draft2,
+    id: 'smoke-sent-2',
+    folder: 'sent',
+    body: 'See the plan.',
+    attachments: [{ ...part, source: { kind: 'part', messageId: draft2?.id, part: part?.id } }],
+  };
+  await j('POST', '/api/actions', { clientId: 'smoke', actions: [{ type: 'upsert', message: sendDraft }, { type: 'remove', id: draft2?.id }] }, token);
+  const got2 = await until(async () => (await inFolder(BOB, 'INBOX', { source: true })).find((x) => x.envelope.subject === 'Plan attached'), 20000);
+  check('sent draft carries its attachment', /filename="?plan\.txt/i.test(got2?.source?.toString() || '') && /the plan/.test(got2?.source?.toString() || ''));
+  const draftGone = await until(async () => !(await inFolder(ALICE, 'Drafts')).some((x) => x.envelope.subject === 'Plan attached'), 15000);
+  check('sent draft removed from Drafts', !!draftGone);
 
-  // Incoming mail from outside, through the gateway.
-  const inNoKey = await fetch(base + '/api/inbound', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
-  check('the incoming-mail gateway needs its key', inNoKey.status === 401);
-  const inRes = await fetch(base + '/api/inbound', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-mboux-key': 'test-key-123' },
-    body: JSON.stringify({ from: 'News Desk <news@paper.example>', to: 'bob@mboux.example', subject: 'Morning edition', text: 'Headlines today.' }),
+  // Mail changed in another app shows up here.
+  await imap(ALICE, async (c) => {
+    const lock = await c.getMailboxLock('Projects');
+    try {
+      await c.messageFlagsRemove({ all: true }, ['\\Seen']);
+    } finally {
+      lock.release();
+    }
   });
-  const inData = await inRes.json();
-  const bobBox4 = await j('GET', '/api/mailbox', null, bobToken);
-  check('mail from outside arrives through the gateway', inData.delivered === 1 && bobBox4.data.state.messages.some((m) => m.subject === 'Morning edition'));
+  const unread = await until(async () => (await j('GET', '/api/mailbox', null, token)).data.state.messages.find((m) => m.id === msg.id && !m.read), 20000);
+  check('changes made elsewhere sync back', !!unread);
 
-  const site = await fetch(base + '/');
-  check('serves the website', site.status === 200 && (await site.text()).includes('Mboux Mail'));
+  // Delete.
+  await j('POST', '/api/actions', { clientId: 'smoke', actions: [{ type: 'destroy', ids: [msg.id] }] }, token);
+  const gone = await until(async () => !(await inFolder(ALICE, 'Projects')).length);
+  check('deleted on the server', !!gone);
 
-  // Many requests at once.
-  const t0 = Date.now();
-  const results = await Promise.all(
-    Array.from({ length: 150 }, () => fetch(`${base}/api/messages?box=inbox&limit=20`, { headers: { authorization: `Bearer ${token}` } })),
-  );
-  const okCount = results.filter((r) => r.status === 200).length;
-  check('handles 150 requests at once', okCount === 150, `${okCount} ok in ${Date.now() - t0} ms`);
+  // Rename and delete the folder.
+  await j('POST', '/api/actions', { clientId: 'smoke', actions: [{ type: 'renameFolder', id: 'f:smoke1', name: 'Work' }] }, token);
+  const renamed = await until(() => imap(ALICE, async (c) => (await c.list()).some((f) => f.path === 'Work')));
+  check('folder renamed on the server', !!renamed);
+  await j('POST', '/api/actions', { clientId: 'smoke', actions: [{ type: 'deleteFolder', id: 'f:smoke1' }] }, token);
+  const removed = await until(() => imap(ALICE, async (c) => !(await c.list()).some((f) => f.path === 'Work')));
+  check('folder deleted on the server', !!removed);
 
-  await wait(1300);
-  const after = await j('GET', '/api/health');
-  check('writes changes to disk in the background', after.data.pendingWrites === 0);
+  // Survives a restart.
+  ev.close();
+  await stopServer();
+  startServer();
+  await ready();
+  const after = await j('GET', '/api/mailbox', null, token);
+  check('still signed in after a restart', after.status === 200);
+  check('cached mail is still there', after.data?.state.messages.some((m) => m.id === reply.id));
+
+  const searched = await j('GET', `/api/search?q=${encodeURIComponent('Thanks Bob')}`, null, token);
+  check('search finds the sent message', searched.data?.items?.some((m) => m.id === reply.id));
+
+  const accounts = await j('GET', '/api/accounts', null, token);
+  check('account list has no secrets', accounts.status === 200 && !JSON.stringify(accounts.data).includes('"pw"'));
+  if (ev.notices.length) console.log('Notices:', ev.notices);
 } catch (e) {
-  console.log('FAIL  ' + e.message);
+  console.error(e);
   failed++;
 } finally {
-  server.kill();
-  await wait(300);
+  if (server && server.exitCode === null) await stopServer();
+  if (startedGreenmail && !process.env.SMOKE_KEEP) execFileSync('docker', ['rm', '-f', 'mboux-smoke-greenmail'], { stdio: 'ignore' });
   rmSync(dataDir, { recursive: true, force: true });
-  if (errors.trim()) console.log('server errors:\n' + errors);
-  console.log(failed ? `${failed} check(s) failed` : 'All server checks passed');
-  process.exit(failed ? 1 : 0);
 }
+
+if (errors.trim()) console.log('\nServer errors:\n' + errors.trim());
+console.log(failed ? `\n${failed} check(s) failed` : '\nAll checks passed');
+process.exit(failed ? 1 : 0);

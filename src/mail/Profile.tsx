@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Alias, HiddenAddress, MailState, Plan, Person, Profile as ProfileT } from './types';
 import { IBack, IClose, ICheck, IPlus, MbouxLogo } from '../Icons';
-import { changePasswordRemote, endSessions, listSessions, type RemoteSession } from '../api';
+import { endSessions, listSessions, type RemoteSession } from '../api';
 import { uid } from './reducer';
 import { fileSize, initials } from './util';
 
@@ -78,6 +78,7 @@ interface Props {
   onSignOut: () => void;
   onToast: (t: string) => void;
   onOpenSettings: () => void;
+  onOpenAccounts: () => void;
 }
 
 type Sheet = null | 'plan' | 'photo';
@@ -142,10 +143,12 @@ export default function Profile(p: Props) {
             </button>
             <h1>{fullName}</h1>
             <div className="pf-email">{p.me.email}</div>
-            <div className={`pf-badge ${paid ? 'plus' : ''}`}>{paid ? `${plan.name} subscriber` : 'Free account'}</div>
+            {!p.token && <div className={`pf-badge ${paid ? 'plus' : ''}`}>{paid ? `${plan.name} subscriber` : 'Free account'}</div>}
           </section>
 
           <div className="pf-grid">
+            {!p.token && (
+            <>
             {/* ---------- Storage ---------- */}
             <Card title="Storage" wide action={<button className="pf-link" onClick={() => setSheet('plan')}>Manage</button>}>
               <div className="pf-storage-line">
@@ -185,6 +188,8 @@ export default function Profile(p: Props) {
                 {paid ? 'Change Storage Plan' : 'Upgrade'}
               </button>
             </Card>
+            </>
+            )}
 
             <PersonalInfo pf={p.state.profile} onSave={(patch) => {
               p.onPatch(patch);
@@ -202,11 +207,24 @@ export default function Profile(p: Props) {
               onSignOut={p.onSignOut}
             />
 
-            <Aliases pf={pf} onPatch={p.onPatch} onToast={p.onToast} />
+            {!p.token && (
+              <>
+                <Aliases pf={pf} onPatch={p.onPatch} onToast={p.onToast} />
+                <HideMyAddress pf={pf} paid={paid} onPatch={p.onPatch} onToast={p.onToast} onUpgrade={() => setSheet('plan')} />
+                <CustomDomain pf={pf} me={p.me} paid={paid} onPatch={p.onPatch} onToast={p.onToast} onUpgrade={() => setSheet('plan')} />
+              </>
+            )}
 
-            <HideMyAddress pf={pf} paid={paid} onPatch={p.onPatch} onToast={p.onToast} onUpgrade={() => setSheet('plan')} />
-
-            <CustomDomain pf={pf} me={p.me} paid={paid} onPatch={p.onPatch} onToast={p.onToast} onUpgrade={() => setSheet('plan')} />
+            {p.token && (
+              <Card title="Mail Accounts">
+                <p className="pf-muted">
+                  {(p.state.accounts ?? []).map((a) => a.email).join(', ') || 'No accounts connected.'}
+                </p>
+                <button className="pf-btn" onClick={p.onOpenAccounts}>
+                  Manage Accounts
+                </button>
+              </Card>
+            )}
 
             <Devices token={p.token} onToast={p.onToast} onSignOut={p.onSignOut} />
 
@@ -335,35 +353,7 @@ function Security({
   onToast: (t: string) => void;
   onSignOut: () => void;
 }) {
-  const [pwOpen, setPwOpen] = useState(false);
-  const [cur, setCur] = useState('');
-  const [next, setNext] = useState('');
-  const [again, setAgain] = useState('');
-  const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
   const [phone, setPhone] = useState(pf.phone);
-  const strength = next.length >= 12 && /[A-Z]/.test(next) && /\d/.test(next) ? 3 : next.length >= 8 ? 2 : next ? 1 : 0;
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErr('');
-    if (next.length < 8) return setErr('Use at least 8 characters.');
-    if (next !== again) return setErr('The new passwords don’t match.');
-    if (!token) return setErr('Passwords are kept by the Mboux server. Start it and sign in again to change yours.');
-    setBusy(true);
-    try {
-      await changePasswordRemote(token, cur, next);
-      setPwOpen(false);
-      setCur('');
-      setNext('');
-      setAgain('');
-      onToast('Password changed. Other browsers were signed out.');
-    } catch (x) {
-      setErr((x as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <Card title="Sign-In and Security">
@@ -389,49 +379,14 @@ function Security({
 
       <div className="pf-item">
         <div>
-          <div className="pf-item-title">Password</div>
-          <div className="pf-item-sub">{token ? 'Change the password you use to sign in.' : 'Kept by the Mboux server.'}</div>
-        </div>
-        <button className="pf-link" onClick={() => setPwOpen((o) => !o)}>
-          {pwOpen ? 'Cancel' : 'Change'}
-        </button>
-      </div>
-      <div className={`pf-collapse ${pwOpen ? 'open' : ''}`}>
-        <form className="pf-form" onSubmit={submit}>
-          <input type="password" placeholder="Current password" value={cur} onChange={(e) => setCur(e.target.value)} autoComplete="current-password" aria-label="Current password" />
-          <input type="password" placeholder="New password" value={next} onChange={(e) => setNext(e.target.value)} autoComplete="new-password" aria-label="New password" />
-          <div className={`pf-strength s${strength}`} aria-hidden>
-            <i />
-            <i />
-            <i />
-            <span>{['', 'Weak', 'Good', 'Strong'][strength]}</span>
+          <div className="pf-item-title">Signing in</div>
+          <div className="pf-item-sub">
+            {token
+              ? 'You sign in with your mail account. Its password or app password is kept encrypted on your Mboux server.'
+              : 'This sample mailbox is kept in this browser only.'}
           </div>
-          <input type="password" placeholder="Confirm new password" value={again} onChange={(e) => setAgain(e.target.value)} autoComplete="new-password" aria-label="Confirm new password" />
-          {err && <div className="pf-error">{err}</div>}
-          <div className="pf-actions">
-            <button className="pf-btn primary" disabled={busy || !next}>
-              {busy ? 'Changing…' : 'Change Password'}
-            </button>
-          </div>
-        </form>
-      </div>
-
-      <label className="pf-item toggle">
-        <div>
-          <div className="pf-item-title">Two-factor authentication</div>
-          <div className="pf-item-sub">{pf.twoFactor ? 'On – a code is needed on new browsers.' : 'Off'}</div>
         </div>
-        <input
-          type="checkbox"
-          className="switch"
-          checked={pf.twoFactor}
-          onChange={(e) => {
-            if (!e.target.checked && !window.confirm('Turn off two-factor authentication? Your account will be less secure.')) return;
-            onPatch({ twoFactor: e.target.checked });
-            onToast(e.target.checked ? 'Two-factor authentication turned on' : 'Two-factor authentication turned off');
-          }}
-        />
-      </label>
+      </div>
 
       <button
         className="pf-btn danger"

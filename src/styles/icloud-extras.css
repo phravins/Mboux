@@ -635,3 +635,195 @@
     overflow: visible !important;
   }
 }
+
+/* ---------- Settings → Account: connected mail accounts ---------- */
+.is-accts li.is-acct {
+  display: block;
+  padding: 10px 11px;
+}
+.is-acct-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.is-acct-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+.is-acct-text {
+  flex: 1;
+  min-width: 0;
+}
+.is-acct-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.is-acct-prov {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--m-field);
+  color: var(--m-label-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+.is-acct-mail {
+  color: var(--m-label-2);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.is-acct-status {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--m-green);
+}
+.is-acct-status.s-connecting,
+.is-acct-status.s-syncing {
+  color: var(--m-label-2);
+}
+.is-acct-status.s-error,
+.is-acct-status.s-reauth {
+  color: var(--m-red);
+}
+.is-btn.small {
+  height: 28px;
+  margin: 0;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+.is-acct-edit {
+  margin-top: 10px;
+}
+.is-srv {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.is-srv legend {
+  padding: 0;
+  margin-bottom: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--m-label-2);
+}
+.is-srv-row {
+  display: flex;
+  gap: 6px;
+}
+.is-srv-row .grow {
+  flex: 1;
+  min-width: 0;
+}
+.is-srv-row .port {
+  width: 84px;
+  flex: none;
+}
+.is-srv-row select {
+  font: inherit;
+  font-size: 14px;
+  color: var(--m-label);
+  background: var(--m-field);
+  border: 0;
+  border-radius: 8px;
+  padding: 0 8px;
+}
+
+/* ---------- account problems shown above the message list ---------- */
+.acct-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 10px 0;
+  padding: 8px 10px 8px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--m-red) 12%, transparent);
+  color: var(--m-label);
+  font-size: 13px;
+  line-height: 1.35;
+}
+.acct-banner span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.acct-banner button {
+  flex: none;
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--m-blue-strong);
+  color: #fff !important;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.acct-banner button.quiet {
+  background: transparent;
+  color: var(--m-label-2) !important;
+  padding: 0 6px;
+}
+
+/* ---------- message bodies downloaded when opened ---------- */
+.msg-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--m-label-2);
+}
+.msg-loading .spinner {
+  display: inline-block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-color: var(--m-sep-strong);
+  border-top-color: var(--m-label-2);
+}
+.msg-load-err {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--m-red) 10%, transparent);
+  font-size: 13px;
+}
+a.att {
+  color: inherit;
+  text-decoration: none;
+}
+.cmp-att.uploading {
+  opacity: 0.6;
+}
+
+/* ---------- end of the message list ---------- */
+.list-more {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 14px 12px 22px;
+  font-size: 12.5px;
+  color: var(--m-label-2);
+  text-align: center;
+}
+.list-more button {
+  height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--m-field);
+  color: var(--m-blue) !important;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.list-more button:disabled {
+  color: var(--m-label-3) !important;
+  cursor: default;
+}

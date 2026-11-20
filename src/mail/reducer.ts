@@ -1,5 +1,5 @@
 /* Mail rules shared by the website and the Node.js server: every change to a mailbox is an Action. */
-import type { BoxId, FlagColor, Folder, MailState, Message, Profile, Settings } from './types';
+import type { AccountSummary, BoxId, FlagColor, Folder, MailState, Message, Profile, Settings } from './types';
 
 export type Action =
   | { type: 'read'; ids: string[]; read: boolean }
@@ -16,12 +16,14 @@ export type Action =
   | { type: 'settings'; patch: Partial<Settings> }
   | { type: 'empty'; folder: string }
   | { type: 'replace'; state: MailState }
-  | { type: 'profile'; patch: Partial<Profile> };
+  | { type: 'profile'; patch: Partial<Profile> }
+  /* Sent by the server: the connected accounts and how their sync is going. */
+  | { type: 'accounts'; accounts: AccountSummary[] };
 
 export const ACTION_TYPES = new Set<string>([
   'read', 'flag', 'move', 'destroy', 'upsert', 'remove', 'mark', 'addFolder',
   'renameFolder', 'deleteFolder', 'vip', 'settings', 'empty', 'replace', 'profile',
-]);
+]); // 'accounts' only ever comes from the server
 
 export function reducer(s: MailState, a: Action): MailState {
   const touch = (ids: string[], f: (m: Message) => Message) => {
@@ -73,6 +75,8 @@ export function reducer(s: MailState, a: Action): MailState {
       return a.state;
     case 'profile':
       return { ...s, profile: { ...s.profile, ...a.patch } };
+    case 'accounts':
+      return { ...s, accounts: a.accounts };
     default:
       return s;
   }

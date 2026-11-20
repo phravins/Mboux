@@ -1,34 +1,107 @@
 import { useEffect, useRef, useState } from 'react';
 import { IClose, MbouxLogo } from '../Icons';
-import { nameFromEmail } from './session';
+import {
+  connectAccount,
+  discover,
+  oauthUrl,
+  serverHealth,
+  type ApiError,
+  type Health,
+  type Security,
+  type ServerSettings,
+} from '../api';
+import type { AccountSummary, Person, Provider } from '../mail/types';
+
+type Step = 'choose' | 'password' | 'manual' | 'checking';
+
+interface ProviderInfo {
+  id: Provider;
+  label: string;
+  mark: React.ReactNode;
+  tint: string;
+  /* What the password field is called, and where to make one. */
+  secret: string;
+  help?: { text: string; url: string };
+}
+
+const PROVIDERS: ProviderInfo[] = [
+  { id: 'google', label: 'Google', mark: 'G', tint: '#4285f4', secret: 'Password' },
+  { id: 'microsoft', label: 'Microsoft', mark: <MsMark />, tint: '#2f2f2f', secret: 'Password' },
+  {
+    id: 'icloud',
+    label: 'iCloud Mail',
+    mark: <CloudMark />,
+    tint: '#3693f3',
+    secret: 'App-specific password',
+    help: {
+      text: 'iCloud needs an app-specific password. Sign in at account.apple.com, open Sign-In and Security, then App-Specific Passwords.',
+      url: 'https://account.apple.com/account/manage',
+    },
+  },
+  {
+    id: 'yahoo',
+    label: 'Yahoo Mail',
+    mark: 'Y!',
+    tint: '#6001d2',
+    secret: 'App password',
+    help: {
+      text: 'Yahoo needs an app password. Open Account Security in your Yahoo account and choose Generate app password.',
+      url: 'https://login.yahoo.com/account/security',
+    },
+  },
+  { id: 'other', label: 'Other Mail', mark: '@', tint: '#8e8e93', secret: 'Password' },
+];
+
+const validEmail = (e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e.trim());
+
+const blankServer = (host = '', port = 993, security: Security = 'tls', user = ''): ServerSettings => ({ host, port, security, user });
+
+export interface SignedIn {
+  token: string;
+  me: Person;
+}
 
 export default function SignIn({
-  onCancel,
-  onSubmit,
+  mode = 'signin',
+  token,
+  initialError,
   closing,
+  onCancel,
+  onSignedIn,
+  onAdded,
+  onDemo,
 }: {
-  onCancel: () => void;
-  /* Resolves with an error message, or null once signed in. */
-  onSubmit: (d: { email: string; password: string; name: string; create: boolean }) => Promise<string | null>;
+  /* "signin": the mailbox is the way in. "add": connect another mailbox while signed in. */
+  mode?: 'signin' | 'add';
+  token?: string;
+  initialError?: string;
   closing?: boolean;
+  onCancel: () => void;
+  onSignedIn?: (s: SignedIn) => void;
+  onAdded?: (a: AccountSummary) => void;
+  onDemo?: () => void;
 }) {
-  const [step, setStep] = useState<'email' | 'password'>('email');
+  const [health, setHealth] = useState<Health | null | undefined>(undefined);
+  const [step, setStep] = useState<Step>('choose');
+  const [provider, setProvider] = useState<ProviderInfo>(PROVIDERS[4]);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [keep, setKeep] = useState(true);
-  const [mode, setMode] = useState<'signin' | 'create'>('signin');
   const [name, setName] = useState('');
+  const [imap, setImap] = useState<ServerSettings>(blankServer());
+  const [smtp, setSmtp] = useState<ServerSettings>(blankServer('', 465, 'tls'));
+  const [manualFrom, setManualFrom] = useState<Step>('password');
+  const [checking, setChecking] = useState(0); // 0 incoming, 1 outgoing
+  const [error, setError] = useState(initialError ?? '');
+  const [suggest, setSuggest] = useState<'google' | 'microsoft' | null>(null);
+  const [busy, setBusy] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const emailRef = useRef<HTMLInputElement>(null);
-  const pwRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    emailRef.current?.focus();
-  }, [mode]);
+    void serverHealth().then(setHealth);
+  }, []);
   useEffect(() => {
-    if (step === 'password') window.setTimeout(() => pwRef.current?.focus(), 260);
+    if (step === 'password') window.setTimeout(() => emailRef.current?.focus(), 60);
   }, [step]);
 
   const close = () => {
@@ -36,73 +109,189 @@ export default function SignIn({
     window.setTimeout(onCancel, 260);
   };
   useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === 'Escape' && close();
+    const k = (e: KeyboardEvent) => e.key === 'Escape' && step !== 'checking' && close();
     document.addEventListener('keydown', k);
     return () => document.removeEventListener('keydown', k);
   });
 
-  const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  const oauthReady = (p: Provider) => (p === 'google' || p === 'microsoft' ? !!health?.oauth[p] : true);
 
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const choose = (p: ProviderInfo) => {
     setError('');
-    if (step === 'email') {
-      if (!validEmail) {
-        setError('Enter a valid email address.');
+    setSuggest(null);
+    if (p.id === 'google' || p.id === 'microsoft') {
+      if (!oauthReady(p.id)) {
+        setError(`${p.label} sign-in isn't set up on this Mboux server yet. Ask whoever runs it to add the ${p.label} app keys, or use an app password with Other Mail.`);
         return;
       }
-      setBusy(true);
-      window.setTimeout(() => {
-        setBusy(false);
-        setStep('password');
-      }, 550);
+      window.location.href = oauthUrl(p.id, { token, hint: validEmail(email) ? email.trim() : undefined });
       return;
     }
-    if (password.length < 4) {
-      setError('Your password must be at least 4 characters.');
-      return;
-    }
-    setBusy(true);
-    const addr = email.trim().toLowerCase();
-    onSubmit({ email: addr, password, name: (mode === 'create' && name.trim()) || nameFromEmail(addr), create: mode === 'create' }).then(
-      (err) => {
-        if (err) {
-          setBusy(false);
-          setError(err);
-        }
-      },
-    );
+    setProvider(p);
+    setStep('password');
   };
+
+  /* Fills the manual form with whatever the server could work out for this address. */
+  const openManual = async () => {
+    setError('');
+    setManualFrom(step);
+    const addr = email.trim().toLowerCase();
+    if (validEmail(addr) && !imap.host) {
+      setBusy(true);
+      try {
+        const d = await discover(addr);
+        if (d.config) {
+          setImap({ ...d.config.imap });
+          setSmtp({ ...d.config.smtp });
+        } else {
+          const domain = addr.split('@')[1];
+          setImap(blankServer(`imap.${domain}`, 993, 'tls', addr));
+          setSmtp(blankServer(`smtp.${domain}`, 465, 'tls', addr));
+        }
+      } catch {
+        /* leave it blank */
+      } finally {
+        setBusy(false);
+      }
+    } else if (!imap.user) {
+      setImap((s) => ({ ...s, user: addr }));
+      setSmtp((s) => ({ ...s, user: addr }));
+    }
+    setStep('manual');
+  };
+
+  const connect = async (manual: boolean) => {
+    const addr = email.trim().toLowerCase();
+    setError('');
+    setSuggest(null);
+    if (!validEmail(addr)) return setError('Enter a valid email address.');
+    if (!password) return setError(`Enter the ${provider.secret.toLowerCase()} for this account.`);
+    if (manual && (!imap.host.trim() || !smtp.host.trim())) return setError('Enter both the incoming and outgoing server names.');
+
+    // An address at Gmail or Outlook works better with their own sign-in.
+    if (provider.id === 'other' && !manual) {
+      try {
+        const d = await discover(addr);
+        if ((d.provider === 'google' || d.provider === 'microsoft') && d.oauth) setSuggest(d.provider);
+      } catch {
+        /* carry on */
+      }
+    }
+
+    const back = step;
+    setStep('checking');
+    setChecking(0);
+    const t = window.setTimeout(() => setChecking(1), 1600);
+    try {
+      const r = await connectAccount(
+        {
+          provider: provider.id,
+          email: addr,
+          password,
+          name: name.trim() || undefined,
+          ...(manual ? { imap: { ...imap, user: imap.user.trim() || addr }, smtp: { ...smtp, user: smtp.user.trim() || addr } } : {}),
+        },
+        mode === 'add' ? token : undefined,
+      );
+      window.clearTimeout(t);
+      if (r.token && r.me) onSignedIn?.({ token: r.token, me: r.me });
+      else onAdded?.(r.account);
+    } catch (e) {
+      window.clearTimeout(t);
+      const err = e as ApiError;
+      setStep(back);
+      if (err.status === 422) {
+        setError(err.message);
+        void openManual();
+        return;
+      }
+      setError(
+        err.status === 401 && provider.help
+          ? `${err.message} ${provider.id === 'icloud' || provider.id === 'yahoo' ? 'Use an app password, not your normal password.' : ''}`.trim()
+          : err.message,
+      );
+    }
+  };
+
+  const title =
+    step === 'choose'
+      ? mode === 'add'
+        ? 'Add a Mail Account'
+        : 'Sign in to Mboux Mail'
+      : step === 'manual'
+        ? 'Server Settings'
+        : step === 'checking'
+          ? 'Connecting…'
+          : provider.label;
 
   return (
     <div className={`signin-backdrop ${leaving ? 'leaving' : ''} ${closing ? 'success' : ''}`}>
-      <div className="signin-card" role="dialog" aria-modal="true" aria-labelledby="signin-title">
-        <button className="signin-close" aria-label="Close" onClick={close}>
-          <IClose size={14} />
-        </button>
+      <div className={`signin-card step-${step}`} role="dialog" aria-modal="true" aria-labelledby="signin-title">
+        {step !== 'checking' && (
+          <button className="signin-close" aria-label="Close" onClick={close}>
+            <IClose size={14} />
+          </button>
+        )}
+        {(step === 'password' || step === 'manual') && (
+          <button
+            className="signin-back"
+            onClick={() => {
+              setError('');
+              setStep(step === 'manual' ? manualFrom : 'choose');
+            }}
+          >
+            ‹ Back
+          </button>
+        )}
         <div className="signin-icon">
-          <MbouxLogo size={64} />
-        </div>
-        <h1 id="signin-title">{mode === 'signin' ? 'Sign in to Mboux Mail' : 'Create your Mboux Mail'}</h1>
-        <p className="signin-sub">
-          {mode === 'signin'
-            ? 'Sign in with your Mboux account. New here? Any new email and password creates one.'
-            : 'Choose an address and password for your new mailbox.'}
-        </p>
-        <form onSubmit={submit} noValidate>
-          {mode === 'create' && (
-            <div className="field-group single">
-              <input
-                className="field"
-                placeholder="Your name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                autoComplete="name"
-              />
-            </div>
+          {step === 'choose' || step === 'checking' ? (
+            <MbouxLogo size={64} />
+          ) : (
+            <span className="prov-mark big" style={{ background: provider.tint }}>
+              {provider.mark}
+            </span>
           )}
-          <div className={`field-group ${step === 'password' ? 'two' : 'single'}`}>
-            <div className="field-wrap">
+        </div>
+        <h1 id="signin-title">{title}</h1>
+
+        {step === 'choose' && (
+          <>
+            <p className="signin-sub">
+              {mode === 'add' ? 'Choose where the mailbox is.' : 'Sign in with the mailbox you already use. Your mail stays with your provider.'}
+            </p>
+            <div className="prov-grid">
+              {PROVIDERS.map((p) => {
+                const off = health !== undefined && !oauthReady(p.id);
+                return (
+                  <button key={p.id} className={`prov-btn ${off ? 'off' : ''}`} onClick={() => choose(p)}>
+                    <span className="prov-mark" style={{ background: p.tint }}>
+                      {p.mark}
+                    </span>
+                    <span className="prov-label">{p.label}</span>
+                    {off && <span className="prov-hint">Not set up</span>}
+                  </button>
+                );
+              })}
+            </div>
+            {health === null && <div className="signin-error show">The Mboux server isn't reachable, so mail accounts can't be connected right now.</div>}
+            <div className={`signin-error ${error ? 'show' : ''}`} role="alert">
+              {error}
+            </div>
+          </>
+        )}
+
+        {step === 'password' && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void connect(false);
+            }}
+            noValidate
+          >
+            <p className="signin-sub">
+              {provider.id === 'other' ? 'Enter your email address and password. Mboux finds the mail servers for you.' : `Connect your ${provider.label} account.`}
+            </p>
+            <div className="field-stack">
               <input
                 ref={emailRef}
                 className="field"
@@ -110,73 +299,175 @@ export default function SignIn({
                 placeholder="Email address"
                 value={email}
                 autoComplete="username"
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  if (step === 'password') setStep('email');
-                }}
+                onChange={(e) => setEmail(e.target.value)}
                 aria-label="Email address"
               />
-              {step === 'email' && (
-                <button
-                  type="submit"
-                  className={`field-go ${validEmail ? 'ready' : ''} ${busy ? 'busy' : ''}`}
-                  aria-label="Continue"
-                  disabled={busy}
-                >
-                  {busy ? <span className="spinner" /> : <span className="go-arrow">→</span>}
-                </button>
-              )}
+              <input
+                className="field"
+                type="password"
+                placeholder={provider.secret}
+                value={password}
+                autoComplete="current-password"
+                onChange={(e) => setPassword(e.target.value)}
+                aria-label={provider.secret}
+              />
+              <input className="field" placeholder="Your name (optional)" value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" aria-label="Your name" />
             </div>
-            <div className="pw-slot" aria-hidden={step !== 'password'}>
-              <div className="field-wrap">
-                <input
-                  ref={pwRef}
-                  className="field"
-                  type="password"
-                  placeholder="Password"
-                  value={password}
-                  autoComplete={mode === 'create' ? 'new-password' : 'current-password'}
-                  onChange={(e) => setPassword(e.target.value)}
-                  tabIndex={step === 'password' ? 0 : -1}
-                  aria-label="Password"
-                />
-                <button
-                  type="submit"
-                  className={`field-go ${password.length >= 4 ? 'ready' : ''} ${busy ? 'busy' : ''}`}
-                  aria-label="Sign in"
-                  disabled={busy}
-                  tabIndex={step === 'password' ? 0 : -1}
-                >
-                  {busy ? <span className="spinner" /> : <span className="go-arrow">→</span>}
-                </button>
-              </div>
+            {provider.help && (
+              <p className="signin-help">
+                {provider.help.text}{' '}
+                <a href={provider.help.url} target="_blank" rel="noreferrer noopener">
+                  Open
+                </a>
+              </p>
+            )}
+            <Suggestion suggest={suggest} email={email} token={token} />
+            <div className={`signin-error ${error ? 'show' : ''}`} role="alert">
+              {error}
             </div>
-          </div>
-          <div className={`signin-error ${error ? 'show' : ''}`} role="alert">
-            {error}
-          </div>
-          <label className="keep">
-            <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} />
-            <span>Keep me signed in</span>
-          </label>
-        </form>
-        <div className="signin-links">
-          <a href="#" onClick={(e) => e.preventDefault()}>
-            Forgotten your password?
-          </a>
-          <a
-            href="#"
-            onClick={(e) => {
+            <button className="signin-primary" disabled={busy}>
+              {busy ? <span className="spinner light" /> : 'Connect'}
+            </button>
+            {provider.id === 'other' && (
+              <button type="button" className="signin-quiet" onClick={() => void openManual()} disabled={busy}>
+                Edit server settings manually
+              </button>
+            )}
+          </form>
+        )}
+
+        {step === 'manual' && (
+          <form
+            onSubmit={(e) => {
               e.preventDefault();
-              setMode((m) => (m === 'signin' ? 'create' : 'signin'));
-              setStep('email');
-              setError('');
+              void connect(true);
             }}
+            noValidate
           >
-            {mode === 'signin' ? 'Create a new account' : 'I already have an account'}
-          </a>
-        </div>
+            <p className="signin-sub">Your provider's help pages list these. Usernames are normally your full email address.</p>
+            {!email && (
+              <div className="field-stack">
+                <input className="field" type="email" placeholder="Email address" value={email} onChange={(e) => setEmail(e.target.value)} aria-label="Email address" />
+                <input className="field" type="password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} aria-label="Password" />
+              </div>
+            )}
+            <ServerFields title="Incoming mail (IMAP)" value={imap} onChange={setImap} email={email} kind="imap" />
+            <ServerFields title="Outgoing mail (SMTP)" value={smtp} onChange={setSmtp} email={email} kind="smtp" />
+            <div className={`signin-error ${error ? 'show' : ''}`} role="alert">
+              {error}
+            </div>
+            <button className="signin-primary">Connect</button>
+          </form>
+        )}
+
+        {step === 'checking' && (
+          <div className="signin-progress" aria-live="polite">
+            <p className="signin-sub">{email.trim()}</p>
+            <ol>
+              <li className={checking === 0 ? 'now' : 'done'}>
+                <span className="dot">{checking === 0 ? <span className="spinner" /> : '✓'}</span> Checking incoming mail…
+              </li>
+              <li className={checking === 1 ? 'now' : 'todo'}>
+                <span className="dot">{checking === 1 ? <span className="spinner" /> : ''}</span> Checking outgoing mail…
+              </li>
+            </ol>
+          </div>
+        )}
+
+        {step === 'choose' && mode === 'signin' && (
+          <div className="signin-links">
+            <a
+              href="#demo"
+              onClick={(e) => {
+                e.preventDefault();
+                onDemo?.();
+              }}
+            >
+              Look around with sample mail instead
+            </a>
+          </div>
+        )}
       </div>
     </div>
+  );
+}
+
+function Suggestion({ suggest, email, token }: { suggest: 'google' | 'microsoft' | null; email: string; token?: string }) {
+  if (!suggest) return null;
+  const label = suggest === 'google' ? 'Google' : 'Microsoft';
+  return (
+    <p className="signin-help">
+      This address is run by {label}.{' '}
+      <a href={oauthUrl(suggest, { hint: email.trim(), token })}>Sign in with {label} instead</a>
+    </p>
+  );
+}
+
+function ServerFields({
+  title,
+  value,
+  onChange,
+  email,
+  kind,
+}: {
+  title: string;
+  value: ServerSettings;
+  onChange: (s: ServerSettings) => void;
+  email: string;
+  kind: 'imap' | 'smtp';
+}) {
+  const set = (patch: Partial<ServerSettings>) => onChange({ ...value, ...patch });
+  const portFor = (s: Security) => (kind === 'imap' ? (s === 'tls' ? 993 : 143) : s === 'tls' ? 465 : 587);
+  return (
+    <fieldset className="srv">
+      <legend>{title}</legend>
+      <label>
+        <span>Server</span>
+        <input value={value.host} placeholder={kind === 'imap' ? 'imap.example.com' : 'smtp.example.com'} onChange={(e) => set({ host: e.target.value.trim() })} spellCheck={false} autoCapitalize="off" />
+      </label>
+      <div className="srv-row">
+        <label>
+          <span>Port</span>
+          <input inputMode="numeric" value={value.port || ''} onChange={(e) => set({ port: Number(e.target.value.replace(/\D/g, '').slice(0, 5)) || 0 })} />
+        </label>
+        <label>
+          <span>Security</span>
+          <select
+            value={value.security}
+            onChange={(e) => {
+              const s = e.target.value as Security;
+              set({ security: s, port: portFor(s) });
+            }}
+          >
+            <option value="tls">SSL/TLS</option>
+            <option value="starttls">STARTTLS</option>
+            <option value="none">None (not safe)</option>
+          </select>
+        </label>
+      </div>
+      <label>
+        <span>Username</span>
+        <input value={value.user} placeholder={email || 'you@example.com'} onChange={(e) => set({ user: e.target.value.trim() })} spellCheck={false} autoCapitalize="off" />
+      </label>
+    </fieldset>
+  );
+}
+
+function MsMark() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden>
+      <rect x="1" y="1" width="9.5" height="9.5" fill="#f25022" />
+      <rect x="11.5" y="1" width="9.5" height="9.5" fill="#7fba00" />
+      <rect x="1" y="11.5" width="9.5" height="9.5" fill="#00a4ef" />
+      <rect x="11.5" y="11.5" width="9.5" height="9.5" fill="#ffb900" />
+    </svg>
+  );
+}
+
+function CloudMark() {
+  return (
+    <svg width="24" height="16" viewBox="0 0 24 16" aria-hidden>
+      <path d="M19 15H6a5 5 0 0 1-.6-9.96A6.5 6.5 0 0 1 17.7 6 4.5 4.5 0 0 1 19 15z" fill="#fff" />
+    </svg>
   );
 }

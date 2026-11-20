@@ -1,4 +1,4 @@
-import type { MailState, Message, Person, Profile } from './types';
+import type { MailState, Message, Person, Profile, Settings } from './types';
 
 const H = 3600_000;
 const D = 24 * H;
@@ -24,6 +24,32 @@ const people = {
   spam2: P('Account Team', 'verify@secure-login.example'),
   sam: P('Sam Whitfield', 'sam.w@quickmail.example'),
 };
+
+export function defaultSettings(): Settings {
+  return {
+    theme: 'auto',
+    signature: '',
+    undoSeconds: 10,
+    preview: 2,
+    showCc: true,
+    markReadDelay: 'immediate',
+    autoReply: false,
+    autoReplyText: "I'm away at the moment and will reply when I'm back.",
+    layout: 'columns',
+    showAvatars: true,
+    categories: false,
+    showCleanup: true,
+    deleteTo: 'trash',
+    binDays: 30,
+    junkDays: 30,
+    loadRemote: true,
+    protectActivity: true,
+    replyQuote: true,
+    defaultFrom: '',
+    summaries: true,
+    smartReplies: true,
+  };
+}
 
 export function seedState(me: Person): MailState {
   const now = Date.now();
@@ -274,29 +300,7 @@ export function seedState(me: Person): MailState {
     ],
     vips: [people.mum.email, people.maya.email],
     profile: defaultProfile(me),
-    settings: {
-      theme: 'auto',
-      signature: '',
-      undoSeconds: 10,
-      preview: 2,
-      showCc: true,
-      markReadDelay: 'immediate',
-      autoReply: false,
-      autoReplyText: "I'm away at the moment and will reply when I'm back.",
-      layout: 'columns',
-      showAvatars: true,
-      categories: false,
-      showCleanup: true,
-      deleteTo: 'trash',
-      binDays: 30,
-      junkDays: 30,
-      loadRemote: true,
-      protectActivity: true,
-      replyQuote: true,
-      defaultFrom: '',
-      summaries: true,
-      smartReplies: true,
-    },
+    settings: defaultSettings(),
   };
 }
 
