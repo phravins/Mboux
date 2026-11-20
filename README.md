@@ -1,45 +1,156 @@
-# Mboux Mail
+<p align="center">
+  <img src="docs/assets/logo.svg" width="120" height="120" alt="Mboux Mail logo">
+</p>
 
-Mboux is a web mail client for your existing mailboxes: Google, Microsoft, iCloud, Yahoo, or any IMAP/SMTP provider. You sign in with a mail account; there's no separate Mboux password. You can add several accounts, and their mail is shown in one unified inbox.
+<h1 align="center">Mboux Mail</h1>
 
-- **Incoming:** IMAP. INBOX gets live updates through IDLE, and the other folders are checked on a timer.
-- **Outgoing:** SMTP through the account itself. Sends go through an outbox that survives a restart and retries after 1, 5 and 30 minutes.
-- **Two-way sync:** being read, flags (with Apple Mail colours), moves, deletes, folders and drafts are all written back to the mail server.
+<p align="center">
+  <b>A fast, good-looking web mail client for the mailboxes you already have.</b><br>
+  Google · Microsoft · iCloud · Yahoo · any IMAP/SMTP server
+</p>
 
-## Quick start
+<p align="center">
+  <img alt="Status: in development" src="https://img.shields.io/badge/status-in%20development-orange">
+  <img alt="Node.js 22.5+" src="https://img.shields.io/badge/node-%E2%89%A5%2022.5-339933?logo=node.js&logoColor=white">
+  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white">
+  <img alt="React 18" src="https://img.shields.io/badge/React-18-61dafb?logo=react&logoColor=black">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+</p>
 
-Requirements: Node.js 22.5 or newer (the server uses the built-in `node:sqlite`).
+<p align="center">
+  <a href="#-run-it-locally">Run locally</a> ·
+  <a href="#-screenshots">Screenshots</a> ·
+  <a href="#-connecting-accounts">Connecting accounts</a> ·
+  <a href="#%EF%B8%8F-configuration">Configuration</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+> [!IMPORTANT]
+> **🚧 Mboux is under active development.**
+> It already reads, syncs and sends real mail, but things may still change or break between commits.
+> **A stable self-hosted release is coming soon.** Until then, please try it out, but keep backups of anything important and [report what you find](https://github.com/phravins/Mboux/issues).
+
+<p align="center">
+  <img src="docs/screenshots/inbox.png" alt="The Mboux inbox, connected to a real IMAP account, with a message and its PDF attachment open" width="100%">
+</p>
+
+## ✨ What is Mboux?
+
+Mboux is a mail client that runs in your browser and talks to your **real** mail servers. There's no new address and no separate Mboux password: you sign in with the mail account you already have, and your mail stays with your provider.
+
+- **Real IMAP sync.** INBOX updates live through IMAP IDLE. Other folders are checked on a timer.
+- **Two-way.** Reading, flags (with Apple Mail colours), moves, deletes, folders and drafts are all written back to the server, so your phone and other apps stay in step.
+- **Real sending over SMTP**, through the account itself. Mail goes through an outbox that survives a restart and retries after 1, 5 and 30 minutes. Replies keep `In-Reply-To` and `References`, so threads stay together in everyone's client.
+- **Several accounts, one inbox.** Add as many accounts as you like and choose which one to send from.
+- **Attachments** both ways, with inline images in HTML mail.
+- **Private by default.** HTML mail is shown in a sandboxed frame, and remote images are blocked until you allow them. Passwords and tokens are encrypted on disk and never reach the browser.
+- **Light and dark themes**, keyboard shortcuts, smart replies, rules, VIPs, search and Mail Cleanup.
+- **Self-hosted.** One small Node.js server with a built-in SQLite cache. No external database and no native modules.
+
+## 📸 Screenshots
+
+Every screenshot below is the real app, connected to a real IMAP/SMTP server running on a laptop.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/signin.png" alt="Sign-in screen with Google, Microsoft, iCloud, Yahoo and Other Mail"></td>
+    <td width="50%"><img src="docs/screenshots/manual-setup.png" alt="Manual IMAP and SMTP server settings form"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Sign in</b> with the mail account you already have</td>
+    <td align="center"><b>Any provider:</b> settings are found for you, or enter them yourself</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/compose.png" alt="Compose window replying to a message"></td>
+    <td width="50%"><img src="docs/screenshots/accounts.png" alt="Settings showing a connected mail account"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Write and reply,</b> sent over your own SMTP server</td>
+    <td align="center"><b>Manage accounts:</b> connection status, add or remove</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/inbox-dark.png" alt="Dark theme showing an HTML newsletter"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><b>Dark mode,</b> with HTML mail shown safely in a sandbox</td>
+  </tr>
+</table>
+
+## 🚀 Run it locally
+
+### Requirements
+
+- **Node.js 22.5 or newer.** The server uses the built-in `node:sqlite`. Check with `node -v`.
+- **npm**, which comes with Node.js.
+- **Docker** (optional). Only needed for the local test mail server and the end-to-end tests.
+
+### 1. Install and start
 
 ```sh
+git clone https://github.com/phravins/Mboux.git
+cd Mboux
 npm install
-npm run build          # type-check, build the web app and the server
-npm start              # http://localhost:8787
+npm run build      # type-check, then build the web app and the server
+npm start          # → http://localhost:8787
 ```
 
-While developing, run the server and Vite side by side. Vite forwards `/api` to the server:
+Open <http://localhost:8787> and sign in with one of your mail accounts. See [Connecting accounts](#-connecting-accounts) for what each provider needs.
+
+### 2. Just want to look around?
+
+You don't need a mail account to look around. Open <http://localhost:8787/#demo>, or choose **Look around with sample mail instead** on the sign-in screen. Demo mode uses sample mail kept in your browser and never contacts a mail server.
+
+### 3. Try it with a local test mail server
+
+To try real sync and sending without touching your own mailbox, run [GreenMail](https://greenmail-mail-test.github.io/greenmail/), a throwaway IMAP/SMTP server, in Docker:
 
 ```sh
-npm run build:server && npm start     # terminal 1
-npx vite                              # terminal 2 → http://localhost:5173
+docker run -d --name mboux-greenmail -p 3025:3025 -p 3143:3143 \
+  -e GREENMAIL_OPTS="-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 \
+  -Dgreenmail.users=alice:pw@test.example,bob:pw@test.example -Dgreenmail.users.login=email" \
+  greenmail/standalone:2.1.3
 ```
 
-To try the interface with sample mail and no server, open `/#demo` or choose **Look around with sample mail instead** on the sign-in screen. Demo mail stays in your browser.
+Then sign in to Mboux:
 
-## Connecting accounts
+1. Choose **Other Mail** and enter `alice@test.example`, password `pw`.
+2. Choose **Edit server settings manually** and enter:
+
+   | | Server | Port | Security |
+   |---|---|---|---|
+   | IMAP | `127.0.0.1` | `3143` | None |
+   | SMTP | `127.0.0.1` | `3025` | None |
+
+3. Send a message to `bob@test.example`, then sign in as Bob in a private window to see it arrive.
+
+When you're done, remove the server with `docker rm -f mboux-greenmail`.
+
+> GreenMail keeps everything in memory, and "None" security sends passwords in plain text. Use it only on your own machine, for testing.
+
+### 4. Development mode (hot reload)
+
+Run the API server and the Vite dev server side by side. Vite forwards `/api` to the server.
+
+```sh
+npm run build:server && npm start     # terminal 1: API on :8787
+npx vite                              # terminal 2: app on http://localhost:5173
+```
+
+Run `npm run build:server && npm start` again after changing anything in `server/`. Changes in `src/` reload in the browser on their own.
+
+## 📬 Connecting accounts
 
 | Provider | Sign-in | What you need |
 |---|---|---|
-| iCloud | App-specific password | Create one at account.apple.com → Sign-In and Security → App-Specific Passwords |
-| Yahoo | App password | Yahoo account security → Generate app password |
-| Other | Password | Mboux looks up the server settings automatically: autoconfig, then the Thunderbird ISPDB, then DNS SRV and MX records, then common host names. If that fails, choose **Edit manually** and enter the IMAP and SMTP settings yourself |
-| Google | OAuth | An OAuth app of your own (see below) |
-| Microsoft | OAuth | An app registration of your own (see below) |
+| **iCloud** | App-specific password | Create one at account.apple.com → Sign-In and Security → App-Specific Passwords |
+| **Yahoo** | App password | Yahoo account security → Generate app password |
+| **Other** | Password | Nothing else. Mboux looks up the server settings automatically: autoconfig, then the Thunderbird ISPDB, then DNS SRV and MX records, then common host names. If that fails, choose **Edit manually** and enter the IMAP and SMTP settings yourself |
+| **Google** | OAuth | An OAuth app of your own ([setup below](#google)) |
+| **Microsoft** | OAuth | An app registration of your own ([setup below](#microsoft-outlookcom-hotmail-microsoft-365)) |
 
-Mboux checks the login with both the IMAP and the SMTP server before it saves an account.
-
-If an "Other" address uses Google Workspace or Microsoft 365, Mboux spots this from its MX records and offers that provider's sign-in instead.
-
-The Google and Microsoft buttons are switched off until their client ID and secret are set.
+- Mboux checks the login with both the IMAP and the SMTP server before it saves an account.
+- If an "Other" address uses Google Workspace or Microsoft 365, Mboux spots this from its MX records and offers that provider's sign-in instead.
+- The Google and Microsoft buttons show **Not set up** until their client ID and secret are configured.
 
 ### Google
 
@@ -49,6 +160,7 @@ The Google and Microsoft buttons are switched off until their client ID and secr
 4. Under Credentials, create an **OAuth client ID** of type *Web application*. Set its redirect URI to `${PUBLIC_URL}/api/oauth/google/callback`, for example `http://localhost:5173/api/oauth/google/callback` in development.
 5. Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
 
+> [!NOTE]
 > **Testing mode:** while the consent screen is in *Testing*, Google ends refresh tokens after **7 days**. When that happens, Mboux shows a "Sign in again" banner for the account. To avoid it, publish the app to *In production*. It stays unverified and works for up to 100 users, and users see an "unverified app" warning once.
 
 Gmail saves sent mail itself, so Mboux doesn't add its own copy to Sent. Archive maps to `[Gmail]/All Mail`.
@@ -64,9 +176,13 @@ Gmail saves sent mail itself, so Mboux doesn't add its own copy to Sent. Archive
 
 Some Microsoft 365 tenants have SMTP AUTH turned off. An admin can turn it back on for each mailbox under *Mail → Manage email apps → Authenticated SMTP*.
 
-## Configuration
+## ⚙️ Configuration
 
 Set these as environment variables, for example in a `.env` file loaded by your process manager. `.env` files are gitignored.
+
+```sh
+PORT=8787 PUBLIC_URL=https://mail.example.com MBOUX_SECRET=change-me npm start
+```
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -84,18 +200,64 @@ Set these as environment variables, for example in a `.env` file loaded by your 
 | `SYNC_POLL_SECONDS` | `240` | How often folders other than INBOX are checked |
 | `IMAP_DEBUG` | | Set to `1` to log IMAP traffic to the console. Login secrets are masked, but message contents are logged, so use it only while debugging |
 
-## Security notes
+## 🏗️ How it works
+
+```text
+Browser (React + Vite)
+   │  REST + Server-Sent Events  (/api/actions, /api/events)
+Node.js server (TypeScript)
+   ├─ auth/       sign-in, sessions, Google and Microsoft OAuth
+   ├─ accounts/   provider presets, server auto-discovery, connection checks
+   ├─ sync/       one worker per account: IMAP IDLE, polling, MIME parsing
+   ├─ mail/       turns UI actions into IMAP commands, keeps the cache
+   ├─ send/       outbox → SMTP (nodemailer) → copy to Sent
+   ├─ vault.ts    AES-256-GCM encryption for saved secrets
+   └─ db.ts       SQLite cache (built-in node:sqlite)
+        │
+   Your mail servers: Gmail, Outlook, iCloud, Yahoo, any IMAP/SMTP host
+```
+
+The browser never talks to a mail server directly. It sends small actions such as "mark read" or "move to Archive" to the Mboux server, which applies them over IMAP and streams every change back over SSE, so all your open tabs stay in sync.
+
+## 🔒 Security
 
 - Account passwords and OAuth refresh tokens are encrypted at rest with AES-256-GCM. They are never sent to the browser and never written to logs. Access tokens are kept in memory only.
 - Session tokens are stored as hashes.
 - HTML mail is shown in a sandboxed frame with a strict Content Security Policy. Remote images load only if you turn that on in settings.
 - Run Mboux behind HTTPS (for example a reverse proxy such as Caddy or nginx) whenever it's reachable from anywhere other than your own machine. Back up `DATA_DIR`, and keep it private.
 
-## Tests
+Found a security problem? Please report it privately; see [CONTRIBUTING.md](CONTRIBUTING.md#-reporting-security-issues).
+
+## 🧪 Tests
 
 ```sh
 npm run test:unit      # discovery parsing, presets, folder mapping, flag colours, encryption
 npm run test:server    # end-to-end against GreenMail (starts it with Docker on ports 3143/3025)
 ```
 
-The end-to-end test connects an account, receives mail live, and changes flags, folders and moves. It also sends a reply with an attachment and checks threading, the Sent copy and \Answered. It saves drafts, including sending a draft written in another app together with its attachments. Finally, it restarts the server and checks that the cache and the session survive.
+The end-to-end test:
+
+- connects an account and receives mail live;
+- changes flags, folders and moves;
+- sends a reply with an attachment and checks threading, the Sent copy and `\Answered`;
+- saves drafts, including sending a draft written in another app together with its attachments;
+- restarts the server and checks that the cache and the session survive.
+
+## 🗺️ Roadmap
+
+- [x] Real IMAP/SMTP mail for Google, Microsoft, iCloud, Yahoo and any other provider
+- [x] Several accounts with a unified inbox
+- [x] Two-way sync of read state, flags, moves, folders and drafts
+- [x] Outbox with retries, attachments and threading headers
+- [ ] **Stable self-hosted release** with versioned builds and upgrade notes
+- [ ] Docker image and `docker compose` setup
+- [ ] Server-side rules and vacation responder
+- [ ] Full-text search on the server for large mailboxes
+
+## 🤝 Contributing
+
+Contributions are welcome: bug reports, ideas, docs and code. Read **[CONTRIBUTING.md](CONTRIBUTING.md)** to get set up.
+
+## 📄 License
+
+Mboux is released under the [MIT License](LICENSE).
