@@ -1,0 +1,9 @@
+# A message was moved out of Junk (and not to the Bin): teach Rspamd it isn't spam.
+require ["vnd.dovecot.pipe", "copy", "imapsieve", "environment", "variables"];
+if environment :matches "imap.mailbox" "*" {
+  set "mailbox" "${1}";
+}
+if string "${mailbox}" "Trash" {
+  stop;
+}
+pipe :copy "rspamd-learn" ["ham"];

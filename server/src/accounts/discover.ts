@@ -10,7 +10,7 @@ export interface Discovery {
   provider: Provider;
   /* Present when the servers were found; missing means the person must type them in. */
   config?: AccountConfig;
-  source: 'preset' | 'autoconfig' | 'ispdb' | 'srv' | 'mx' | 'guess' | 'none';
+  source: 'preset' | 'hosted' | 'autoconfig' | 'ispdb' | 'srv' | 'mx' | 'guess' | 'none';
 }
 
 const TIMEOUT = 4000;

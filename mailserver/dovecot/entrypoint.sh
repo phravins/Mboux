@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+: "${MAIL_HOSTNAME:?Set MAIL_HOSTNAME, the public name of the server}"
+RSPAMD_URL="${RSPAMD_URL:-http://rspamd:11334}"
+
+sed "s|@MAIL_HOSTNAME@|${MAIL_HOSTNAME}|g" /etc/dovecot/dovecot.conf.in > /etc/dovecot/dovecot.conf
+sed "s|@RSPAMD_URL@|${RSPAMD_URL%/}|g" /usr/local/lib/dovecot/rspamd-learn.in > /usr/local/lib/dovecot/sieve-pipe/rspamd-learn
+chmod 755 /usr/local/lib/dovecot/sieve-pipe/rspamd-learn
+
+/usr/local/bin/mboux-tls.sh
+install -d -o vmail -g vmail -m 0750 /var/vmail
+# The server's own scripts are compiled here, as root: at delivery Dovecot runs as vmail and can't write next to them.
+for s in /etc/dovecot/sieve/*.sieve; do sievec "$s"; done
+/usr/local/bin/wait-for-directory.sh
+exec dovecot -F

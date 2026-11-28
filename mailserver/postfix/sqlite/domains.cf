@@ -1,0 +1,3 @@
+# Domains this server receives mail for: its own, the relay domain, and custom domains whose DNS points here.
+dbpath = /var/lib/mboux/directory/directory.db
+query = SELECT name FROM domains WHERE name = '%s' AND active = 1

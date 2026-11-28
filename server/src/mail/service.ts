@@ -7,6 +7,7 @@ import { build, makeMessageId } from '../send/compose';
 import { snippetOf } from '../sync/mime';
 import { newId } from '../db';
 import type { Outbox } from '../send/outbox';
+import type { HostedMail } from '../mailserver/hosted';
 import type { Action } from '../../../src/mail/reducer';
 import type { FlagColor, MailState, Message } from '../../../src/mail/types';
 
@@ -19,6 +20,8 @@ export class MailService implements WorkerHost {
   private workers = new Map<string, AccountWorker>();
   private draftTimers = new Map<string, NodeJS.Timeout>();
   outbox!: Outbox;
+  /* The mail server Mboux runs itself, when MAIL_DOMAIN is set. */
+  hosted: HostedMail | null = null;
 
   constructor(readonly store: Store, readonly cache: MailCache) {}
 
@@ -32,6 +35,8 @@ export class MailService implements WorkerHost {
   }
 
   arrived(account: Account, rows: MessageRow[]) {
+    // A hosted mailbox's filters already ran on the server, as Sieve, while the mail was delivered.
+    if (account.config.hosted) return;
     void this.filterIncoming(account, rows).catch((e) => console.warn('Rules:', (e as Error).message));
   }
 
@@ -149,7 +154,10 @@ export class MailService implements WorkerHost {
         const name = String(a.name).trim().slice(0, 120);
         void this.worker(f.accountId)
           .renameFolder(f, name)
-          .then(() => this.emit(userId, [{ type: 'renameFolder', id: a.id, name }]))
+          .then(() => {
+            this.emit(userId, [{ type: 'renameFolder', id: a.id, name }]);
+            this.hosted?.schedule(userId);
+          })
           .catch((e) => {
             this.emit(userId, [{ type: 'renameFolder', id: f.localId, name: f.name }]);
             this.problem(userId, `Couldn't rename "${f.name}"`, e);
@@ -162,6 +170,7 @@ export class MailService implements WorkerHost {
         // The app moves the folder's messages to the Bin first; on the server they go with the folder.
         void this.worker(f.accountId)
           .deleteFolder(f)
+          .then(() => this.hosted?.schedule(userId))
           .catch((e) => {
             this.emit(userId, [{ type: 'addFolder', folder: clientFolder(f) }]);
             this.problem(userId, `Couldn't delete "${f.name}"`, e, [{ accountId: f.accountId, path: f.path }]);
@@ -177,12 +186,14 @@ export class MailService implements WorkerHost {
       case 'settings': {
         const s = this.store.userState(userId);
         s.settings = { ...s.settings, ...(a.patch ?? {}) };
-        return this.store.saveUserState(userId, s);
+        this.store.saveUserState(userId, s);
+        return this.hosted?.schedule(userId);
       }
       case 'profile': {
         const s = this.store.userState(userId);
         s.profile = { ...s.profile, ...(a.patch ?? {}) };
-        return this.store.saveUserState(userId, s);
+        this.store.saveUserState(userId, s);
+        return this.hosted?.schedule(userId);
       }
       case 'replace': {
         // Mail lives on the mail server; only the app's own settings are taken from a whole-mailbox replace.
@@ -190,7 +201,8 @@ export class MailService implements WorkerHost {
         if (a.state?.settings) s.settings = { ...s.settings, ...a.state.settings };
         if (a.state?.profile) s.profile = { ...s.profile, ...a.state.profile };
         if (Array.isArray(a.state?.vips)) s.vips = a.state.vips.map(String);
-        return this.store.saveUserState(userId, s);
+        this.store.saveUserState(userId, s);
+        return this.hosted?.schedule(userId);
       }
     }
   }
@@ -369,6 +381,7 @@ export class MailService implements WorkerHost {
         // Keep the id the app chose, so messages it moves there right away stay put.
         const fixed = this.cache.addFolder(acc.id, f.path, f.name, null, localId);
         this.emit(userId, [{ type: 'addFolder', folder: clientFolder(fixed) }]);
+        this.hosted?.schedule(userId);
       })
       .catch((e) => {
         this.emit(userId, [{ type: 'deleteFolder', id: localId }]);

@@ -92,3 +92,227 @@ test('vault: secrets round-trip and tampering is caught', () => {
   assert.ok(!vault.signedOk('a/c', sig));
   assert.ok(!vault.signedOk('a/b', 'short'));
 });
+
+/* ---------- the hosted mail server (mailserver/) ---------- */
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+const { sha512Crypt, hashPassword, verifyPassword } = await load('mailserver/crypt.js');
+const { buildSieve, q: sieveString } = await load('mailserver/sieve.js');
+const { Directory, validLocal } = await load('mailserver/directory.js');
+
+test('SHA512-CRYPT matches the published test vectors (and openssl passwd -6)', () => {
+  assert.equal(sha512Crypt('Hello world!', 'saltstring'), '$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1');
+  assert.equal(
+    sha512Crypt('Hello world!', 'saltstringsaltstring', 10000),
+    '$6$rounds=10000$saltstringsaltst$OW1/O6BYHV6BcXZu8QVeXbDWra3Oeqh0sbHbbMCVNSnCM/UrjmM0Dp8vOuZeHBy/YTBmSK6H9qs/y3RnOaw5v.',
+  );
+  assert.equal(
+    sha512Crypt('This is just a test', 'toolongsaltstring', 5000, true),
+    '$6$rounds=5000$toolongsaltstrin$lQ8jolhgVRVhY4b5pZKaysCLi0QBxGoNeKQzQ3glMhwllF7oGDZxUhx1yxdYcz/e1JSbq3y6JMxxl8audkUEm0',
+  );
+  assert.equal(sha512Crypt('long-ish pass with spaces €', 'abcdefgh12345678'), '$6$abcdefgh12345678$Ko3vV.u1ixNK5DXxk7HY8mkK2rWdCRi2Nzv0qm.WKA6VfeEjnfxfK8IVwdUuNCSqC1G5Qy41pPzznIZSPNMix.');
+});
+
+test('passwords are hashed for Dovecot and checked again', () => {
+  const h = hashPassword('pässwörd', 1000);
+  assert.match(h, /^\{SHA512-CRYPT\}\$6\$rounds=1000\$[./0-9A-Za-z]{16}\$[./0-9A-Za-z]{86}$/);
+  assert.notEqual(h, hashPassword('pässwörd', 1000), 'a fresh salt each time');
+  assert.ok(verifyPassword('pässwörd', h));
+  assert.ok(!verifyPassword('passwörd', h));
+  assert.ok(!verifyPassword('x', '{PLAIN}x'), 'other schemes are never accepted');
+  assert.ok(verifyPassword('Hello world!', '$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1'));
+});
+
+const sieveOf = (o) =>
+  buildSieve({
+    blocked: [],
+    rules: [],
+    forwarding: { enabled: false, to: '', keepCopy: true },
+    vacation: { enabled: false, text: '' },
+    addresses: ['alice@mboux.example'],
+    folder: (id) => ({ archive: 'Archive', junk: 'Junk', 'f:proj': 'Projects/2026' })[id] ?? null,
+    ...o,
+  });
+
+test('sieve: nothing set gives a script that does nothing', () => {
+  const s = sieveOf({});
+  assert.ok(!/require|fileinto|vacation|redirect/.test(s.replace(/^#.*$/gm, '')));
+});
+
+test('sieve: blocked senders, then the first matching rule, then the auto-reply', () => {
+  const s = sieveOf({
+    blocked: ['Spam@Example.com', '@bad.example', 'not an address'],
+    rules: [
+      { id: '1', field: 'subject', contains: 'invoice', action: 'move', folder: 'f:proj' },
+      { id: '2', field: 'from', contains: 'boss', action: 'flag' },
+      { id: '3', field: 'to', contains: 'list', action: 'read' },
+      { id: '4', field: 'subject', contains: 'gone', action: 'move', folder: 'f:deleted' },
+      { id: '5', field: 'subject', contains: 'bin me', action: 'trash' },
+      { id: '6', field: 'subject', contains: '   ', action: 'trash' },
+    ],
+    vacation: { enabled: true, text: 'Away' },
+    addresses: ['alice@mboux.example', 'ali@mboux.example'],
+  });
+  assert.match(s, /require \["fileinto", "imap4flags", "mailbox", "vacation"\];/);
+  assert.match(s, /address :is "from" "spam@example\.com", address :domain :is "from" "bad\.example"/);
+  assert.ok(!s.includes('not an address'));
+  assert.match(s, /if header :contains "subject" "invoice" \{\r\n  fileinto :create "Projects\/2026";\r\n  stop;/);
+  assert.match(s, /addflag \["\\\\Flagged", "\$MailFlagBit0"\];\r\n  vacation/, 'a marking rule keeps the message, so it still gets the auto-reply');
+  assert.match(s, /addflag "\\\\Seen";/);
+  assert.ok(!s.includes('"gone"'), 'a rule pointing at a deleted folder does nothing');
+  assert.match(s, /"bin me" \{\r\n  fileinto :create "Trash";\r\n  stop;/);
+  assert.equal((s.match(/^if /gm) || []).length, 5, 'blocked + four usable rules');
+  assert.match(s, /vacation :days 4 :addresses \["alice@mboux\.example", "ali@mboux\.example"\] "Away";\r\n$/);
+  assert.ok(s.indexOf('Blocked') < s.indexOf('invoice') && s.indexOf('invoice') < s.lastIndexOf('# Auto-reply'));
+});
+
+test('sieve: forwarding keeps a copy, or sends everything on', () => {
+  const keep = sieveOf({ forwarding: { enabled: true, to: 'Me@Elsewhere.example', keepCopy: true } });
+  assert.match(keep, /require "copy";/);
+  assert.match(keep, /redirect :copy "me@elsewhere\.example";/);
+  const move = sieveOf({ forwarding: { enabled: true, to: 'me@elsewhere.example', keepCopy: false } });
+  assert.match(move, /redirect "me@elsewhere\.example";\r\nstop;/);
+  assert.ok(!/redirect/.test(sieveOf({ forwarding: { enabled: true, to: 'alice@mboux.example', keepCopy: true } }).replace(/^#.*$/gm, '')), 'never to itself');
+  assert.ok(!/redirect/.test(sieveOf({ forwarding: { enabled: true, to: 'nonsense', keepCopy: true } }).replace(/^#.*$/gm, '')));
+});
+
+test('sieve: text people type is quoted safely', () => {
+  assert.equal(sieveString('say "hi" \\ bye'), '"say \\"hi\\" \\\\ bye"');
+  const s = sieveOf({
+    rules: [{ id: '1', field: 'subject', contains: 'a"b\\c ${x}', action: 'read' }],
+    vacation: { enabled: true, text: 'line one\nline "two"' },
+  });
+  assert.match(s, /header :contains "subject" "a\\"b\\\\c \$\{x\}"/);
+  assert.ok(!s.includes('variables'), 'no variables extension, so ${…} stays literal');
+  assert.match(s, /"line one\r\nline \\"two\\"";/);
+  for (const line of s.split('\r\n')) if (line.startsWith('#')) assert.ok(!line.includes('\n'));
+});
+
+function scratchDir() {
+  const d = mkdtempSync(path.join(tmpdir(), 'mboux-dir-'));
+  return { file: path.join(d, 'directory.db'), done: () => rmSync(d, { recursive: true, force: true }) };
+}
+
+test('directory: mailboxes, reserved names and passwords', () => {
+  const t = scratchDir();
+  const dir = new Directory(t.file);
+  try {
+    assert.equal(statSync(t.file).mode & 0o777, 0o640, 'only the owner and the mail servers’ group can read it');
+    assert.equal(dir.sql.prepare('PRAGMA journal_mode').get().journal_mode, 'delete', 'no WAL: readers need no write access');
+    dir.ensureDomain('mboux.example', 'primary');
+    dir.ensureDomain('privaterelay.mboux.example', 'relay');
+    const m = dir.createMailbox({ address: 'Alice@Mboux.example', password: 'alice-password', name: 'Alice', quota: 1024 });
+    assert.equal(m.address, 'alice@mboux.example');
+    assert.throws(() => dir.createMailbox({ address: 'alice@mboux.example', password: 'xxxxxxxx', quota: 0 }), /taken/);
+    assert.throws(() => dir.createMailbox({ address: 'postmaster@mboux.example', password: 'xxxxxxxx', quota: 0 }), /reserved/);
+    assert.throws(() => dir.createMailbox({ address: 'bob@other.example', password: 'xxxxxxxx', quota: 0 }), /doesn't give out/);
+    assert.throws(() => dir.createMailbox({ address: 'bob@privaterelay.mboux.example', password: 'xxxxxxxx', quota: 0 }), /doesn't give out/);
+    assert.throws(() => dir.createMailbox({ address: 'bob@mboux.example', password: 'short', quota: 0 }), /8 characters/);
+    assert.ok(dir.checkPassword('alice@mboux.example', 'alice-password'));
+    dir.setPassword('alice@mboux.example', 'a-new-password');
+    assert.ok(!dir.checkPassword('alice@mboux.example', 'alice-password'));
+    assert.ok(dir.checkPassword('ALICE@mboux.example', 'a-new-password'));
+    dir.setActive('alice@mboux.example', false);
+    assert.ok(!dir.checkPassword('alice@mboux.example', 'a-new-password'), 'a disabled mailbox cannot sign in');
+    for (const ok of ['a', 'a.b', 'a-b_c9', 'x'.repeat(64)]) assert.ok(validLocal(ok), ok);
+    for (const bad of ['', '.a', 'a.', 'a..b', 'a+b', 'a b', 'a@b', '../x', 'x'.repeat(65)]) assert.ok(!validLocal(bad), bad);
+  } finally {
+    dir.close();
+    t.done();
+  }
+});
+
+test('directory: aliases, relays and custom domains belong to one mailbox each', () => {
+  const t = scratchDir();
+  const dir = new Directory(t.file);
+  try {
+    dir.ensureDomain('mboux.example', 'primary');
+    dir.ensureDomain('privaterelay.mboux.example', 'relay');
+    dir.createMailbox({ address: 'alice@mboux.example', password: 'xxxxxxxx', quota: 0 });
+    dir.createMailbox({ address: 'bob@mboux.example', password: 'xxxxxxxx', quota: 0 });
+    let r = dir.syncAliases('alice@mboux.example', 'alias', [
+      { address: 'ali@mboux.example', active: true },
+      { address: 'bob@mboux.example', active: true },
+      { address: 'abuse@mboux.example', active: true },
+      { address: 'Off@mboux.example', active: false },
+    ]);
+    assert.deepEqual(r, { taken: ['bob@mboux.example'], invalid: ['abuse@mboux.example'] });
+    assert.equal(dir.ownerOf('ali@mboux.example'), 'alice@mboux.example');
+    assert.equal(dir.ownerOf('off@mboux.example'), null, 'a switched-off alias receives nothing');
+    r = dir.syncAliases('bob@mboux.example', 'alias', [{ address: 'ali@mboux.example', active: true }]);
+    assert.deepEqual(r.taken, ['ali@mboux.example'], "someone else's alias can't be taken");
+    dir.syncAliases('alice@mboux.example', 'relay', [{ address: 'quiet_otter_12@privaterelay.mboux.example', active: true }]);
+    assert.deepEqual(dir.addressesOf('alice@mboux.example'), ['alice@mboux.example', 'ali@mboux.example', 'quiet_otter_12@privaterelay.mboux.example']);
+    dir.syncAliases('alice@mboux.example', 'alias', []);
+    assert.equal(dir.ownerOf('ali@mboux.example'), null, 'removing an alias frees it');
+    assert.equal(dir.ownerOf('quiet_otter_12@privaterelay.mboux.example'), 'alice@mboux.example', 'other kinds are left alone');
+
+    const d = dir.claimDomain('Family.example', 'alice@mboux.example');
+    assert.equal(d.active, 0, 'a new domain receives nothing until its DNS is checked');
+    assert.ok(!dir.receives('family.example'));
+    assert.throws(() => dir.claimDomain('family.example', 'bob@mboux.example'), /another account/);
+    assert.throws(() => dir.claimDomain('mboux.example', 'bob@mboux.example'), /another account/);
+    dir.setDomainActive('family.example', true);
+    assert.ok(dir.receives('family.example'));
+    dir.syncAliases('alice@mboux.example', 'domain', [{ address: 'me@family.example', active: true }]);
+    assert.equal(dir.ownerOf('me@family.example'), 'alice@mboux.example');
+    dir.releaseDomains('alice@mboux.example');
+    assert.equal(dir.domain('family.example'), null);
+    assert.equal(dir.ownerOf('me@family.example'), null, 'its addresses go with it');
+
+    dir.setRoleAddresses('mboux.example', 'bob@mboux.example');
+    assert.equal(dir.ownerOf('postmaster@mboux.example'), 'bob@mboux.example');
+    dir.deleteMailbox('alice@mboux.example');
+    assert.equal(dir.ownerOf('quiet_otter_12@privaterelay.mboux.example'), null);
+    assert.equal(dir.mailbox('alice@mboux.example'), null);
+  } finally {
+    dir.close();
+    t.done();
+  }
+});
+
+test('hosted: discovery, sign-up addresses and DNS checks', async () => {
+  const t = scratchDir();
+  process.env.MAIL_DOMAIN = 'mboux.example';
+  process.env.MAIL_DATA_DIR = path.dirname(t.file);
+  const { hosting, resetHostingConfig } = await load('mailserver/config.js');
+  const { HostedMail, addressFor } = await load('mailserver/hosted.js');
+  resetHostingConfig();
+  const cfg = hosting();
+  const h = new HostedMail(cfg, { allAccounts: () => [] }, {}, true);
+  try {
+    assert.equal(cfg.relayDomain, 'privaterelay.mboux.example');
+    assert.equal(cfg.hostname, 'mail.mboux.example');
+    assert.equal(addressFor(cfg, 'Dave'), 'dave@mboux.example');
+    assert.equal(addressFor(cfg, 'dave@mboux.example'), 'dave@mboux.example');
+    assert.equal(addressFor(cfg, 'dave@gmail.com'), null);
+    assert.equal(addressFor(cfg, '../etc'), null);
+    const d = h.discovery('someone@mboux.example');
+    assert.equal(d.source, 'hosted');
+    assert.deepEqual(d.config.imap, { host: 'mail.mboux.example', port: 993, security: 'tls', user: 'someone@mboux.example' });
+    assert.equal(h.discovery('someone@privaterelay.mboux.example'), null, 'relay addresses never sign in');
+    assert.equal(h.discovery('x@gmail.com'), null);
+    const c = h.accountConfig('Alice@mboux.example');
+    assert.equal(c.hosted, true);
+    assert.equal(c.imap.user, 'alice@mboux.example');
+    assert.equal(c.savesSentCopy, false);
+    // A domain whose DNS can't point here (".invalid" never resolves) stays off.
+    h.dir.claimDomain('nothing-here.invalid', 'alice@mboux.example');
+    const r = await h.checkDomain('nothing-here.invalid');
+    assert.equal(r.ok, false);
+    assert.match(r.why, /MX/);
+    assert.ok(!h.dir.receives('nothing-here.invalid'));
+    const recs = h.records('mboux.example');
+    assert.ok(recs.some((x) => x.type === 'MX' && x.value === '10 mail.mboux.example.'));
+    assert.ok(recs.some((x) => x.name === 'sig1._domainkey.mboux.example' && /^v=DKIM1; k=rsa; p=[A-Za-z0-9+/=]{300,}$/.test(x.value)), 'a DKIM key was made');
+    assert.equal(statSync(path.join(cfg.dkimDir, 'mboux.example.sig1.key')).mode & 0o777, 0o640);
+  } finally {
+    h.close();
+    delete process.env.MAIL_DOMAIN;
+    delete process.env.MAIL_DATA_DIR;
+    resetHostingConfig();
+    t.done();
+  }
+});

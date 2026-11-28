@@ -1,0 +1,3 @@
+# Which login (a mailbox address) may send as an address: the mailbox itself, and each of its own extra addresses.
+dbpath = /var/lib/mboux/directory/directory.db
+query = SELECT address FROM mailboxes WHERE address = '%s' AND active = 1 UNION ALL SELECT a.mailbox FROM aliases a JOIN mailboxes m ON m.address = a.mailbox WHERE a.address = '%s' AND a.active = 1 AND m.active = 1

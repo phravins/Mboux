@@ -1,0 +1,3 @@
+# Mailboxes that exist and are switched on (the value only has to be non-empty; Dovecot stores the mail).
+dbpath = /var/lib/mboux/directory/directory.db
+query = SELECT m.address FROM mailboxes m JOIN domains d ON d.name = m.domain WHERE m.address = '%s' AND m.active = 1 AND d.active = 1

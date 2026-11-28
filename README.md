@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Status: in development" src="https://img.shields.io/badge/status-in%20development-orange">
-  <img alt="Node.js 22.5+" src="https://img.shields.io/badge/node-%E2%89%A5%2022.5-339933?logo=node.js&logoColor=white">
+  <img alt="Node.js 22.13+" src="https://img.shields.io/badge/node-%E2%89%A5%2022.13-339933?logo=node.js&logoColor=white">
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white">
   <img alt="React 18" src="https://img.shields.io/badge/React-18-61dafb?logo=react&logoColor=black">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
@@ -21,6 +21,7 @@
   <a href="#-run-it-locally">Run locally</a> ·
   <a href="#-screenshots">Screenshots</a> ·
   <a href="#-connecting-accounts">Connecting accounts</a> ·
+  <a href="#-your-own-mail-server">Own mail server</a> ·
   <a href="#%EF%B8%8F-configuration">Configuration</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
@@ -46,6 +47,7 @@ Mboux is a mail client that runs in your browser and talks to your **real** mail
 - **Private by default.** HTML mail is shown in a sandboxed frame, and remote images are blocked until you allow them. Passwords and tokens are encrypted on disk and never reach the browser.
 - **Light and dark themes**, keyboard shortcuts, smart replies, rules, VIPs, search and Mail Cleanup.
 - **Self-hosted.** One small Node.js server with a built-in SQLite cache. No external database and no native modules.
+- **Or be the mail provider.** With the included Postfix, Dovecot, Rspamd and ClamAV setup, people get addresses at your domain, with real aliases, private relay addresses, custom domains, server-side filters, spam and virus protection. See [Your own mail server](#-your-own-mail-server).
 
 ## 📸 Screenshots
 
@@ -80,7 +82,7 @@ Every screenshot below is the real app, connected to a real IMAP/SMTP server run
 
 ### Requirements
 
-- **Node.js 22.5 or newer.** The server uses the built-in `node:sqlite`. Check with `node -v`.
+- **Node.js 22.13 or newer.** The server uses the built-in `node:sqlite`, which needs no flag from 22.13. Check with `node -v`.
 - **npm**, which comes with Node.js.
 - **Docker** (optional). Only needed for the local test mail server and the end-to-end tests.
 
@@ -176,6 +178,22 @@ Gmail saves sent mail itself, so Mboux doesn't add its own copy to Sent. Archive
 
 Some Microsoft 365 tenants have SMTP AUTH turned off. An admin can turn it back on for each mailbox under *Mail → Manage email apps → Authenticated SMTP*.
 
+## 📮 Your own mail server
+
+Mboux can also host mail itself. [`compose.yaml`](compose.yaml) runs the app together with **Postfix** (SMTP),
+**Dovecot** (IMAP, storage, Sieve filters), **Rspamd** (spam filtering, DKIM signing) and **ClamAV** (viruses):
+
+```sh
+cp .env.example .env               # MAIL_DOMAIN, MAIL_HOSTNAME, PUBLIC_URL, MBOUX_SECRET
+docker compose up -d --build
+docker compose exec mboux npm run mail -- add you@example.com --name "Your Name"
+```
+
+Then sign in with that address through **Other Mail**. The app's aliases, Hide My Address, custom domain, blocked
+senders, rules, forwarding and auto-reply now work on the server itself, for every mail app. Spam lands in Junk,
+viruses are refused, and moving mail in or out of Junk trains the spam filter.
+**[mailserver/README.md](mailserver/README.md)** covers DNS records, certificates, ports, settings and backups.
+
 ## ⚙️ Configuration
 
 Set these as environment variables, for example in a `.env` file loaded by your process manager. `.env` files are gitignored.
@@ -199,6 +217,7 @@ PORT=8787 PUBLIC_URL=https://mail.example.com MBOUX_SECRET=change-me npm start
 | `SYNC_PREFETCH` | `100` | Newest INBOX messages downloaded in full on the first sync, so previews show real text |
 | `SYNC_POLL_SECONDS` | `240` | How often folders other than INBOX are checked |
 | `IMAP_DEBUG` | | Set to `1` to log IMAP traffic to the console. Login secrets are masked, but message contents are logged, so use it only while debugging |
+| `MAIL_DOMAIN` | | Turns on hosting mail at this domain, with the mail server in `compose.yaml`. Its other settings are in [mailserver/README.md](mailserver/README.md#settings) |
 
 ## 🏗️ How it works
 
@@ -211,10 +230,12 @@ Node.js server (TypeScript)
    ├─ sync/       one worker per account: IMAP IDLE, polling, MIME parsing
    ├─ mail/       turns UI actions into IMAP commands, keeps the cache
    ├─ send/       outbox → SMTP (nodemailer) → copy to Sent
+   ├─ mailserver/ hosting mail: the directory Postfix and Dovecot read, Sieve filters, DKIM keys, admin command
    ├─ vault.ts    AES-256-GCM encryption for saved secrets
    └─ db.ts       SQLite cache (built-in node:sqlite)
         │
-   Your mail servers: Gmail, Outlook, iCloud, Yahoo, any IMAP/SMTP host
+   Your mail servers: Gmail, Outlook, iCloud, Yahoo, any IMAP/SMTP host,
+   or Mboux's own: Postfix + Dovecot + Rspamd + ClamAV (mailserver/)
 ```
 
 The browser never talks to a mail server directly. It sends small actions such as "mark read" or "move to Archive" to the Mboux server, which applies them over IMAP and streams every change back over SSE, so all your open tabs stay in sync.
@@ -233,6 +254,7 @@ Found a security problem? Please report it privately; see [CONTRIBUTING.md](CONT
 ```sh
 npm run test:unit      # discovery parsing, presets, folder mapping, flag colours, encryption
 npm run test:server    # end-to-end against GreenMail (starts it with Docker on ports 3143/3025)
+npm run test:mailserver  # end-to-end against the whole Postfix/Dovecot/Rspamd/ClamAV stack in Docker
 ```
 
 The end-to-end test:
@@ -250,8 +272,8 @@ The end-to-end test:
 - [x] Two-way sync of read state, flags, moves, folders and drafts
 - [x] Outbox with retries, attachments and threading headers
 - [ ] **Stable self-hosted release** with versioned builds and upgrade notes
-- [ ] Docker image and `docker compose` setup
-- [ ] Server-side rules and vacation responder
+- [x] Docker image and `docker compose` setup, with a mail server of its own (Postfix, Dovecot, Rspamd, ClamAV)
+- [x] Server-side rules and vacation responder (Sieve), for mailboxes on Mboux's own server
 - [ ] Full-text search on the server for large mailboxes
 
 ## 🤝 Contributing

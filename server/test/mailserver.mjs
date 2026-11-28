@@ -1,0 +1,323 @@
+// End-to-end test of the mail server Mboux hosts: Mboux, Postfix, Dovecot, Rspamd, ClamAV and Redis together in
+// Docker, talking real SMTP and IMAP. Run after `npm run build:server`:
+//   npm run test:mailserver
+// It starts the stack as compose project "mboux-test" (its own ports, network and volumes; see mailserver.env),
+// and removes it afterwards.
+//   MAILSERVER_KEEP=1            leave it running, to look around after a failure
+//   MAILSERVER_REUSE=1           use a "mboux-test" stack that is already running
+//   MAILSERVER_SKIP_APP_BUILD=1  don't build the mboux image (use one already tagged mboux-test-mboux)
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ImapFlow } from 'imapflow';
+import nodemailer from 'nodemailer';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '../..');
+const ENV_FILE = path.join(here, 'mailserver.env');
+const env = Object.fromEntries(
+  readFileSync(ENV_FILE, 'utf8')
+    .split('\n')
+    .filter((l) => /^[A-Z_]+=/.test(l))
+    .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1).trim()]),
+);
+const HOST = '127.0.0.1';
+const base = `http://${HOST}:${env.MBOUX_HTTP_PORT}`;
+const D = env.MAIL_DOMAIN;
+const ALICE = `alice@${D}`;
+const BOB = `bob@${D}`;
+const PW = { alice: 'alice-password-1', bob: 'bob-password-1', admin: 'admin-password-1' };
+const GTUBE = 'XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X';
+const EICAR = Buffer.from('X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*');
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let failed = 0;
+const check = (name, ok, extra = '') => {
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${extra && !ok ? '  ' + extra : ''}`);
+  if (!ok) failed++;
+};
+async function until(fn, ms = 20_000, step = 500) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn().catch(() => undefined);
+    if (v || Date.now() > end) return v;
+    await wait(step);
+  }
+}
+
+const compose = (args, input) =>
+  execFileSync('docker', ['compose', '-p', 'mboux-test', '--env-file', ENV_FILE, ...args], { cwd: root, encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] });
+const cli = (args, input) => compose(['exec', '-T', 'mboux', 'node', '--disable-warning=ExperimentalWarning', 'server/dist/server/src/mailserver/cli.js', ...args], input);
+/* How many messages Rspamd has been taught (the per-class figures in /stat only refresh every minute or two). */
+const learned = () => Number(JSON.parse(compose(['exec', '-T', 'dovecot', 'curl', '-s', 'http://rspamd:11334/stat'])).learned ?? 0);
+
+const portOpen = (port) =>
+  new Promise((res) => {
+    const s = net.connect(Number(port), HOST);
+    s.once('connect', () => (s.destroy(), res(true)));
+    s.once('error', () => res(false));
+  });
+
+/* ---------- the stack ---------- */
+if (!process.env.MAILSERVER_REUSE) {
+  console.log('Building and starting the mail stack (compose project mboux-test)…');
+  compose(['down', '-v', '--remove-orphans']);
+  compose(process.env.MAILSERVER_SKIP_APP_BUILD ? ['build', 'postfix', 'dovecot', 'rspamd', 'clamav'] : ['build']);
+  compose(['up', '-d', '--no-build']);
+}
+
+async function api(method, p, token, body) {
+  const r = await fetch(base + p, {
+    method,
+    headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return { status: r.status, data: await r.json().catch(() => ({})) };
+}
+const actions = (token, list) => api('POST', '/api/actions', token, { clientId: 'mailserver-test', actions: list });
+
+/* Over IMAPS, as any mail app would. The test stack's certificate is self-signed, so it isn't checked here. */
+async function imap(user, pass, fn) {
+  const c = new ImapFlow({ host: HOST, port: Number(env.IMAPS_PORT), secure: true, tls: { rejectUnauthorized: false }, auth: { user, pass }, logger: false });
+  await c.connect();
+  try {
+    return await fn(c);
+  } finally {
+    await c.logout().catch(() => c.close());
+  }
+}
+const messages = (user, pass, folder) =>
+  imap(user, pass, async (c) => {
+    const lock = await c.getMailboxLock(folder);
+    try {
+      const out = [];
+      if (c.mailbox.exists)
+        for await (const m of c.fetch('1:*', { envelope: true, flags: true, source: true })) {
+          const head = m.source.toString('utf8').split(/\r?\n\r?\n/)[0];
+          out.push({ subject: m.envelope.subject, from: m.envelope.from?.[0]?.address, flags: [...m.flags], head });
+        }
+      return out;
+    } finally {
+      lock.release();
+    }
+  });
+const findIn = (user, pass, folder, subject, ms) => until(async () => (await messages(user, pass, folder)).find((m) => m.subject === subject), ms);
+
+const mx = nodemailer.createTransport({ host: HOST, port: Number(env.SMTP_PORT), secure: false, ignoreTLS: true, name: 'mx.outside.example' });
+const inbound = (m) =>
+  mx.sendMail({ from: 'carol@outside.example', date: new Date(), ...m }).then(
+    () => 'accepted',
+    (e) => `${e.responseCode || ''} ${e.response || e.message}`,
+  );
+const submit = (user, pass, m, port = env.SUBMISSION_PORT) =>
+  nodemailer
+    .createTransport({
+      host: HOST,
+      port: Number(port),
+      secure: port === env.SUBMISSIONS_PORT,
+      requireTLS: port !== env.SUBMISSIONS_PORT,
+      tls: { rejectUnauthorized: false },
+      auth: { user, pass },
+    })
+    .sendMail(m)
+    .then(
+      () => 'accepted',
+      (e) => `${e.responseCode || ''} ${e.response || e.message}`,
+    );
+const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+
+try {
+  const up = await until(async () => (await api('GET', '/api/health')).data?.mail?.domain === D, 120_000, 1000);
+  check('Mboux is up and hosting mail', !!up);
+  check('Postfix and Dovecot are listening', !!(await until(async () => (await portOpen(env.SMTP_PORT)) && (await portOpen(env.IMAPS_PORT)), 120_000, 1000)));
+  check('Rspamd is ready', !!(await until(async () => /pong/.test(compose(['exec', '-T', 'dovecot', 'curl', '-s', 'http://rspamd:11334/ping'])), 120_000, 1000)));
+
+  /* ---------- mailboxes ---------- */
+  cli(['add', 'admin', '--quota', '0', '--password-stdin'], PW.admin);
+  cli(['add', 'alice', '--name', 'Alice Example', '--password-stdin'], PW.alice);
+  cli(['add', 'bob', '--password-stdin'], PW.bob);
+  const list = cli(['list']);
+  check('admin command creates mailboxes', list.includes(ALICE) && list.includes(BOB));
+  check('postmaster@ goes to MAIL_POSTMASTER', /system postmaster@mboux\.example/.test(list));
+  check('dovecot accepts the password Mboux hashed', /auth succeeded/.test(compose(['exec', '-T', 'dovecot', 'doveadm', 'auth', 'test', ALICE, PW.alice])));
+
+  const d = await api('POST', '/api/discover', null, { email: ALICE });
+  check('discovery points hosted addresses at this server', d.data.source === 'hosted' && d.data.config.imap.host === env.MAIL_HOSTNAME && d.data.config.imap.port === 993);
+
+  const bad = await api('POST', '/api/connect', null, { provider: 'other', email: ALICE, password: 'wrong' });
+  check('a wrong password is refused', bad.status === 401);
+  const c = await api('POST', '/api/connect', null, { provider: 'other', email: ALICE, password: PW.alice });
+  const T = c.data.token;
+  check('signing in with a hosted address works like any other mailbox', c.status === 200 && !!T && c.data.me.name === 'Alice Example', JSON.stringify(c.data));
+  const online = await until(async () => (await api('GET', '/api/accounts', T)).data.accounts?.[0]?.status === 'online', 30_000);
+  check('the account syncs', !!online);
+  const acc = (await api('GET', '/api/accounts', T)).data.accounts[0];
+  check('account settings show what to use in other mail apps', acc.imap.host === env.MAIL_HOSTNAME && acc.smtp.port === 465);
+
+  const s1 = await api('POST', '/api/signup', null, { email: 'dave', password: 'dave-password-1', name: 'Dave' });
+  check('sign-up creates an address and signs in', s1.status === 200 && s1.data.me?.email === `dave@${D}`, JSON.stringify(s1.data));
+  check('sign-up refuses a taken address', (await api('POST', '/api/signup', null, { email: 'dave', password: 'dave-password-2' })).status === 409);
+  check('sign-up refuses reserved names', (await api('POST', '/api/signup', null, { email: 'postmaster', password: 'xxxxxxxxxx' })).status === 400);
+
+  /* ---------- sending ---------- */
+  const subject1 = `Hello Bob ${unique()}`;
+  await actions(T, [
+    { type: 'upsert', message: { id: `m-${unique()}`, folder: 'sent', from: { name: 'Alice Example', email: ALICE }, to: [{ name: 'Bob', email: BOB }], cc: [], subject: subject1, body: 'Through Postfix, Rspamd and Dovecot.', date: Date.now(), read: true, flag: null } },
+  ]);
+  const got = await findIn(BOB, PW.bob, 'INBOX', subject1);
+  check('mail sent from Mboux arrives', !!got);
+  check('… signed with DKIM for the domain', /DKIM-Signature:[^]*?d=mboux\.example;[^]*?s=sig1;/i.test(got?.head ?? ''));
+  check('… and sealed with ARC', /ARC-Seal:/i.test(got?.head ?? ''));
+  check('… and filed in Sent', !!(await findIn(ALICE, PW.alice, 'Sent', subject1)));
+  const sent = await until(async () => (await api('GET', '/api/messages?box=sent', T)).data.items?.find((m) => m.subject === subject1 && m.delivery === 'Sent'));
+  check('… and the app shows it as sent', !!sent);
+
+  /* ---------- incoming: spam and viruses ---------- */
+  const plain = `Plain hello ${unique()}`;
+  check('mail from outside is accepted', (await inbound({ to: BOB, subject: plain, text: `Hello Bob ${unique()}` })) === 'accepted');
+  const plainGot = await findIn(BOB, PW.bob, 'INBOX', plain);
+  check('… with the checks written in Authentication-Results', /Authentication-Results:/i.test(plainGot?.head ?? ''));
+  check('GTUBE spam is refused at SMTP time', /^554 .*Gtube/i.test(await inbound({ to: BOB, subject: 'Spam', text: `Buy ${GTUBE}` })));
+  const junkSubject = `Probably spam ${unique()}`;
+  check('likely spam is accepted…', (await inbound({ to: BOB, subject: junkSubject, text: `Buy Y${GTUBE.slice(1)}` })) === 'accepted');
+  check('… and filed in Junk', !!(await findIn(BOB, PW.bob, 'Junk', junkSubject)));
+  check('a virus is refused', /^554 .*virus/i.test(await inbound({ to: BOB, subject: 'Virus', text: 'See attached', attachments: [{ filename: 'eicar.com', content: EICAR }] })));
+  check('unknown addresses are refused', /^550/.test(await inbound({ to: `nobody@${D}`, subject: 'x', text: 'x' })));
+  check('the server is no open relay', /^554 .*Relay access denied/i.test(await inbound({ to: 'someone@gmail.com', subject: 'x', text: 'x' })));
+
+  /* ---------- profile → server: aliases, blocked senders, rules, auto-reply ---------- */
+  await actions(T, [
+    {
+      type: 'profile',
+      patch: {
+        aliases: [
+          { id: 'a1', address: `ali@${D}`, label: 'Alias', color: '#007aff', enabled: true },
+          { id: 'a2', address: BOB, label: 'Alias', color: '#007aff', enabled: true },
+        ],
+        blocked: ['spammer@outside.example', '@blocked.example'],
+        rules: [
+          { id: 'r1', field: 'subject', contains: 'invoice', action: 'move', folder: 'archive' },
+          { id: 'r2', field: 'from', contains: 'boss@', action: 'flag' },
+        ],
+      },
+    },
+    { type: 'settings', patch: { autoReply: true, autoReplyText: 'Away until Monday.' } },
+  ]);
+  const fixed = await until(async () => {
+    const p = (await api('GET', '/api/mailbox', T)).data.state.profile;
+    return p.aliases.length === 1 && p.aliases[0].address === `ali@${D}` ? p : null;
+  });
+  check("an alias someone else has is taken back out of the profile", !!fixed);
+  check('the filters are on the server', !!(await until(async () => /vacation :days 4/.test(compose(['exec', '-T', 'dovecot', 'doveadm', 'sieve', 'get', '-u', ALICE, 'mboux'])))));
+
+  const tag = unique();
+  await inbound({ from: 'spammer@outside.example', to: ALICE, subject: `Blocked ${tag}`, text: 'x' });
+  await inbound({ from: 'someone@blocked.example', to: ALICE, subject: `Blocked domain ${tag}`, text: 'x' });
+  await inbound({ from: 'shop@outside.example', to: ALICE, subject: `Your invoice ${tag}`, text: 'x' });
+  await inbound({ from: 'boss@outside.example', to: ALICE, subject: `From the boss ${tag}`, text: 'x' });
+  check('blocked senders go to the Bin', !!(await findIn(ALICE, PW.alice, 'Trash', `Blocked ${tag}`)));
+  check('blocked domains go to the Bin', !!(await findIn(ALICE, PW.alice, 'Trash', `Blocked domain ${tag}`)));
+  check('a rule moves mail to Archive', !!(await findIn(ALICE, PW.alice, 'Archive', `Your invoice ${tag}`)));
+  const boss = await findIn(ALICE, PW.alice, 'INBOX', `From the boss ${tag}`);
+  check('a rule flags mail orange', !!boss && boss.flags.includes('\\Flagged') && boss.flags.includes('$MailFlagBit0'), JSON.stringify(boss?.flags));
+
+  check('Bob may send over submission (587, STARTTLS)', (await submit(BOB, PW.bob, { from: BOB, to: `ali@${D}`, subject: `Via the alias ${tag}`, text: 'Hi Alice' })) === 'accepted');
+  check('mail to an alias arrives', !!(await findIn(ALICE, PW.alice, 'INBOX', `Via the alias ${tag}`)));
+  const reply = await findIn(BOB, PW.bob, 'INBOX', `Re: Via the alias ${tag}`);
+  check('the auto-reply answers, from the alias', !!reply && reply.from === `ali@${D}` && /Auto-Submitted: auto-replied/i.test(reply.head));
+  check('… signed with DKIM', /DKIM-Signature:[^]*?d=mboux\.example;/i.test(reply?.head ?? ''));
+  check('nobody can send as someone else', /^553 .*not owned/i.test(await submit(BOB, PW.bob, { from: ALICE, to: 'carol@outside.example', subject: 'Spoof', text: 'x' })));
+  const plainSubmit = await nodemailer
+    .createTransport({ host: HOST, port: Number(env.SUBMISSION_PORT), secure: false, ignoreTLS: true, auth: { user: BOB, pass: PW.bob } })
+    .sendMail({ from: BOB, to: ALICE, subject: 'x', text: 'x' })
+    .then(() => 'accepted', (e) => String(e.response || e.message));
+  check('submission refuses to sign in without TLS', plainSubmit !== 'accepted', plainSubmit);
+
+  /* ---------- Junk teaches Rspamd ---------- */
+  const learnSubject = `Learn from this ${tag}`;
+  const words = 'cheap watches limited offer exclusive deal discount premium luxury replica bargain unbeatable price today only hurry';
+  const learnMid = `<learn-${tag}@outside.example>`;
+  await inbound({ to: ALICE, subject: learnSubject, messageId: learnMid, text: `${words} ${tag} ${words.split(' ').reverse().join(' ')}` });
+  const learnId = (await until(async () => (await api('GET', '/api/messages?box=inbox', T)).data.items?.find((m) => m.subject === learnSubject), 30_000))?.id;
+  check('new mail shows up in the app straight away (IMAP IDLE)', !!learnId);
+  const n0 = learned();
+  await actions(T, [{ type: 'move', ids: [learnId], folder: 'junk' }]);
+  check('moving mail into Junk teaches Rspamd it is spam', !!(await until(async () => learned() > n0, 90_000, 1000)));
+  const n1 = learned();
+  await actions(T, [{ type: 'move', ids: [learnId], folder: 'inbox' }]);
+  // Rspamd may have learned it as ham by itself on arrival (autolearn); then it says so instead of counting it again.
+  const toldHam = () => learned() > n1 || compose(['logs', 'rspamd']).split('\n').some((l) => l.includes(learnMid) && /already learned as ham/.test(l));
+  check('moving it out again teaches Rspamd it is not', !!(await until(async () => toldHam(), 90_000, 1000)));
+
+  /* ---------- Hide My Address and a custom domain ---------- */
+  const relay = `quiet_otter_${tag.slice(-4)}@${env.MAIL_RELAY_DOMAIN || `privaterelay.${D}`}`;
+  const paused = `misty_maple_${tag.slice(-4)}@${env.MAIL_RELAY_DOMAIN || `privaterelay.${D}`}`;
+  await actions(T, [
+    {
+      type: 'profile',
+      patch: {
+        plan: '50',
+        hidden: [
+          { id: 'h1', address: relay, label: 'Shop', note: '', active: true, created: Date.now() },
+          { id: 'h2', address: paused, label: 'Old', note: '', active: false, created: Date.now() },
+        ],
+        domain: { name: 'alice-family.example', verified: true, addresses: ['hello@alice-family.example'] },
+      },
+    },
+  ]);
+  await until(async () => /receiving mail/.test(cli(['domains']).split('\n').find((l) => l.startsWith('alice-family.example')) ?? ''));
+  check('a relay address delivers', (await inbound({ to: relay, subject: `Relay ${tag}`, text: 'x' })) === 'accepted' && !!(await findIn(ALICE, PW.alice, 'INBOX', `Relay ${tag}`)));
+  check('a paused relay address refuses mail', /^550/.test(await inbound({ to: paused, subject: 'x', text: 'x' })));
+  check('a custom domain address delivers', (await inbound({ to: 'hello@alice-family.example', subject: `Domain ${tag}`, text: 'x' })) === 'accepted' && !!(await findIn(ALICE, PW.alice, 'INBOX', `Domain ${tag}`)));
+  check('other addresses at the custom domain are refused', /^550/.test(await inbound({ to: 'nobody@alice-family.example', subject: 'x', text: 'x' })));
+  check('Alice may send as her custom domain (465, TLS)', (await submit(ALICE, PW.alice, { from: 'hello@alice-family.example', to: BOB, subject: `From my domain ${tag}`, text: 'x' }, env.SUBMISSIONS_PORT)) === 'accepted');
+  const fromDomain = await findIn(BOB, PW.bob, 'INBOX', `From my domain ${tag}`);
+  check('… signed with that domain’s own DKIM key', /DKIM-Signature:[^]*?d=alice-family\.example;/i.test(fromDomain?.head ?? ''));
+  check('… but not as a paused relay', /^553/.test(await submit(ALICE, PW.alice, { from: paused, to: BOB, subject: 'x', text: 'x' })));
+
+  const ov = (await api('GET', '/api/mailserver', T)).data;
+  const mine = ov.mailboxes?.[0];
+  check('the overview shows storage used and allowed', mine?.quota?.used > 0 && mine.quota.limit === 5120 * 1024 * 1024, JSON.stringify(mine?.quota));
+  check('… the extra addresses', mine?.addresses?.some((a) => a.address === `ali@${D}`) && mine.addresses.some((a) => a.address === paused && !a.active));
+  check('… and the custom domain’s DNS records', mine?.customDomain?.active && mine.customDomain.records.some((r) => r.name === 'sig1._domainkey.alice-family.example'));
+
+  const serverInbox = (await messages(ALICE, PW.alice, 'INBOX')).map((m) => m.subject).sort();
+  const appInbox = await until(async () => {
+    const items = (await api('GET', '/api/messages?box=inbox&limit=500', T)).data.items.map((m) => m.subject).sort();
+    return JSON.stringify(items) === JSON.stringify(serverInbox) ? items : null;
+  }, 30_000);
+  check('the app has exactly what the server has in the Inbox', !!appInbox, JSON.stringify(serverInbox));
+
+  /* ---------- password change ---------- */
+  check('a password change needs the current one', (await api('POST', '/api/mailserver/password', T, { current: 'nope', password: 'alice-password-2' })).status === 401);
+  check('the password can be changed', (await api('POST', '/api/mailserver/password', T, { current: PW.alice, password: 'alice-password-2' })).status === 200);
+  check('… the old one stops working', await imap(ALICE, PW.alice, async () => false).catch(() => true));
+  PW.alice = 'alice-password-2';
+  check('… and Mboux stays connected', !!(await until(async () => (await api('GET', '/api/accounts', T)).data.accounts?.[0]?.status === 'online', 30_000)));
+
+  /* ---------- ClamAV unavailable: nothing gets in unscanned ---------- */
+  compose(['stop', 'clamav']);
+  const r = await inbound({ to: BOB, subject: `While ClamAV is down ${tag}`, text: `unique ${unique()}`, attachments: [{ filename: 'a.pdf', content: Buffer.from(unique().repeat(20)) }] });
+  check('while the virus scanner is down, senders are asked to try later', /^451/.test(r), r);
+  compose(['start', 'clamav']);
+} catch (e) {
+  console.error(e);
+  failed++;
+} finally {
+  if (failed && !process.env.MAILSERVER_REUSE) {
+    for (const s of ['mboux', 'postfix', 'dovecot', 'rspamd']) {
+      console.log(`\n----- ${s} (last lines) -----`);
+      try {
+        console.log(compose(['logs', '--tail', '25', s]).split('\n').filter((l) => !/maps\.rspamd\.com|query timed out/.test(l)).join('\n'));
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  if (!process.env.MAILSERVER_KEEP && !process.env.MAILSERVER_REUSE) compose(['down', '-v', '--remove-orphans']);
+}
+
+console.log(failed ? `\n${failed} check(s) failed` : '\nAll mail server checks passed');
+process.exit(failed ? 1 : 0);

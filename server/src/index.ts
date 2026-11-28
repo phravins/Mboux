@@ -18,6 +18,9 @@ import { PRESETS, presetConfig, type AccountConfig, type ServerSettings } from '
 import { verifyImap, verifySmtp, rememberAccessToken, forgetAccessToken, AuthProblem } from './accounts/connection';
 import { startUrl, takePending, exchangeCode, oauthConfigured, isOAuthProvider, type OAuthProvider } from './auth/oauth';
 import { clientFolder } from './sync/worker';
+import { hosting } from './mailserver/config';
+import { HostedMail, addressFor } from './mailserver/hosted';
+import { DirectoryError } from './mailserver/directory';
 import { ACTION_TYPES, messagesIn, type Action } from '../../src/mail/reducer';
 import type { Provider } from '../../src/mail/types';
 
@@ -36,6 +39,11 @@ const cache = new MailCache(db);
 const svc = new MailService(store, cache);
 const outbox = new Outbox(svc, path.join(DATA_DIR, 'uploads'));
 svc.outbox = outbox;
+/* The mail server Mboux runs itself (Postfix, Dovecot, Rspamd, ClamAV), when MAIL_DOMAIN is set. */
+const hostCfg = hosting();
+const hosted = hostCfg ? new HostedMail(hostCfg, store, cache) : null;
+svc.hosted = hosted;
+if (hosted) console.log(`Hosting mail for @${hostCfg!.domain} (relay addresses @${hostCfg!.relayDomain}) on ${hostCfg!.hostname}`);
 
 /* ---------- rate limits (token buckets per address) ---------- */
 function limiter(rate: number, burst: number) {
@@ -126,7 +134,33 @@ function saveAccount(o: {
 
 function afterAccountChange(userId: string, fromClient = '') {
   broadcast(userId, [{ type: 'accounts', accounts: store.accountsOf(userId).map(summary) }], fromClient);
+  hosted?.schedule(userId);
 }
+
+/* Discovery, with the hosted domains answered here first. */
+const discoverAny = async (email: string) => hosted?.discovery(email) ?? discover(email);
+const isHosted = (email: string) => !!hosted?.hostsDomain(email.split('@')[1] || '');
+
+/* A hosted account's own server settings are internal; people see the ones to use in other mail apps. */
+const shownServers = (a: Account) =>
+  a.config.hosted && hostCfg
+    ? { imap: { ...hostCfg.publicImap, user: a.email }, smtp: { ...hostCfg.publicSmtp, user: a.email } }
+    : { imap: { ...a.config.imap }, smtp: { ...a.config.smtp } };
+
+function requireHosting(): HostedMail {
+  if (!hosted) throw new HttpError(404, 'This Mboux server doesn\'t host mailboxes of its own.');
+  return hosted;
+}
+
+/* Storage used and allowed, as the IMAP server reports it (RFC 2087). */
+const quotaOf = (a: Account) =>
+  svc.worker(a.id).run(async (c) => {
+    const q = await c.getQuota('INBOX');
+    if (!q || !q.storage) return null;
+    // imapflow's types say "used", but it hands back "usage" (in bytes).
+    const st = q.storage as { used?: number; usage?: number; limit?: number };
+    return { used: Number(st.usage ?? st.used ?? 0), limit: st.limit ? Number(st.limit) : null };
+  });
 
 /* Pictures inside an HTML message point at cid: parts; turn them into links the browser can load. */
 function rewriteCids(id: string, html: string, attachments: { id?: string; cid?: string }[]) {
@@ -152,6 +186,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
         name: 'mboux',
         oauth: { google: oauthConfigured('google'), microsoft: oauthConfigured('microsoft') },
         providers: Object.values(PRESETS).map((p) => ({ id: p.id, label: p.label, auth: p.auth, domains: p.domains, help: p.help })),
+        ...(hostCfg ? { mail: { domain: hostCfg.domain, relayDomain: hostCfg.relayDomain, hostname: hostCfg.hostname, signup: hostCfg.signup } } : {}),
         ...store.stats(),
       });
 
@@ -160,7 +195,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       const b = await readBody(req);
       const email = String(b.email ?? '').trim().toLowerCase();
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new HttpError(400, 'Enter a valid email address.');
-      const d = await discover(email);
+      const d = await discoverAny(email);
       return send(req, res, 200, { ...d, oauth: d.provider === 'google' || d.provider === 'microsoft' ? oauthConfigured(d.provider) : false });
     }
 
@@ -173,7 +208,10 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new HttpError(400, 'Enter a valid email address.');
       if (!password) throw new HttpError(400, 'Enter the password for this account.');
       let config: AccountConfig;
-      if (b.imap && b.smtp) {
+      if (isHosted(email)) {
+        // A mailbox on this server: always connected directly, whatever settings were typed in.
+        config = hosted!.accountConfig(email);
+      } else if (b.imap && b.smtp) {
         config = { imap: settingsFrom(b.imap, email), smtp: settingsFrom(b.smtp, email), auth: 'password', savesSentCopy: !!b.savesSentCopy };
       } else if (provider === 'icloud' || provider === 'yahoo') {
         config = presetConfig(PRESETS[provider], email);
@@ -190,12 +228,80 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
         throw new HttpError(e instanceof AuthProblem ? 401 : 502, (e as Error).message);
       }
       const current = optionalUser(req, url);
-      const name = String(b.name || '').trim().slice(0, 80) || email.split('@')[0];
+      const name = String(b.name || '').trim().slice(0, 80) || (config.hosted && hosted!.dir.mailbox(email)?.name) || email.split('@')[0];
       const r = saveAccount({ currentUser: current, email, name, provider, config, secret: { password } });
       afterAccountChange(r.userId);
       if (current) return send(req, res, 200, { account: summary(r.account) });
       const token = store.createSession(r.userId, String(req.headers['user-agent'] ?? ''));
       return send(req, res, 200, { token, me: me(r.userId), account: summary(r.account) });
+    }
+
+    /* ---------- a new address on this server ---------- */
+    case 'POST /api/signup': {
+      const h = requireHosting();
+      if (!allowSignIn(req.socket.remoteAddress || '')) throw new HttpError(429, 'Too many attempts. Wait a minute and try again.');
+      if (h.cfg.signup !== 'open') throw new HttpError(403, 'New addresses on this server are created by whoever runs it.');
+      const b = await readBody(req);
+      const email = addressFor(h.cfg, String(b.email ?? b.local ?? ''));
+      if (!email) throw new HttpError(400, `Choose an address at ${h.cfg.domain} made of letters, numbers, dots, hyphens or underscores.`);
+      const password = String(b.password ?? '');
+      const name = String(b.name || '').trim().slice(0, 80) || email.split('@')[0];
+      try {
+        h.createMailbox({ address: email, password, name });
+      } catch (e) {
+        if (e instanceof DirectoryError) throw new HttpError(/taken/.test(e.message) ? 409 : 400, e.message);
+        throw e;
+      }
+      const config = h.accountConfig(email);
+      try {
+        await verifyImap(config.imap, { password }); // the first sign-in also creates the mailbox's folders
+      } catch (e) {
+        h.dir.deleteMailbox(email);
+        throw new HttpError(502, `The mail server isn't ready: ${(e as Error).message}`);
+      }
+      const current = optionalUser(req, url);
+      const r = saveAccount({ currentUser: current, email, name, provider: 'other', config, secret: { password } });
+      afterAccountChange(r.userId);
+      if (current) return send(req, res, 200, { account: summary(r.account) });
+      const token = store.createSession(r.userId, String(req.headers['user-agent'] ?? ''));
+      return send(req, res, 200, { token, me: me(r.userId), account: summary(r.account) });
+    }
+
+    /* ---------- the hosted mail server ---------- */
+    case 'GET /api/mailserver': {
+      const userId = requireUser(req, url);
+      return send(req, res, 200, await requireHosting().overview(userId, quotaOf));
+    }
+
+    case 'POST /api/mailserver/password': {
+      const userId = requireUser(req, url);
+      const h = requireHosting();
+      if (!allowSignIn(req.socket.remoteAddress || '')) throw new HttpError(429, 'Too many attempts. Wait a minute and try again.');
+      const b = await readBody(req);
+      const a = b.account ? ownAccount(userId, String(b.account)) : h.hostedAccounts(userId)[0];
+      if (!a || !a.config.hosted) throw new HttpError(404, 'That account is not a mailbox on this server.');
+      if (!h.dir.checkPassword(a.email, String(b.current ?? ''))) throw new HttpError(401, "That isn't the current password.");
+      try {
+        h.dir.setPassword(a.email, String(b.password ?? ''));
+      } catch (e) {
+        if (e instanceof DirectoryError) throw new HttpError(400, e.message);
+        throw e;
+      }
+      store.updateAccount(a.id, { secret: { ...store.secret(a.id), password: String(b.password) } });
+      store.setStatus(a.id, 'connecting', null);
+      svc.startAccount(a.id);
+      return send(req, res, 200, { ok: true });
+    }
+
+    case 'POST /api/mailserver/domain/check': {
+      const userId = requireUser(req, url);
+      const h = requireHosting();
+      const a = h.hostedAccounts(userId)[0];
+      const d = a ? h.dir.ownedDomain(a.email) : null;
+      if (!d) throw new HttpError(404, 'Add a custom domain first.');
+      const r = await h.checkDomain(d.name);
+      h.schedule(userId, 0);
+      return send(req, res, 200, { name: d.name, active: r.ok, ...(r.ok ? {} : { problem: r.why }), records: h.records(d.name) });
     }
 
     case 'POST /api/signin-code': {
@@ -291,8 +397,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       const list = store.accountsOf(userId).map((a) => ({
         ...summary(a),
         auth: a.config.auth,
-        imap: { ...a.config.imap },
-        smtp: { ...a.config.smtp },
+        ...shownServers(a),
       }));
       return send(req, res, 200, { accounts: list });
     }
@@ -365,11 +470,14 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     const patch: { name?: string; config?: AccountConfig; secret?: { password?: string; refreshToken?: string } } = {};
     if (typeof b.name === 'string' && b.name.trim()) patch.name = b.name.trim().slice(0, 80);
     if (a.config.auth === 'password' && (b.password || b.imap || b.smtp)) {
-      const config: AccountConfig = {
-        ...a.config,
-        ...(b.imap ? { imap: settingsFrom(b.imap, a.email) } : {}),
-        ...(b.smtp ? { smtp: settingsFrom(b.smtp, a.email) } : {}),
-      };
+      // A hosted mailbox's servers are this server's own; only its password can be given again.
+      const config: AccountConfig = a.config.hosted
+        ? a.config
+        : {
+            ...a.config,
+            ...(b.imap ? { imap: settingsFrom(b.imap, a.email) } : {}),
+            ...(b.smtp ? { smtp: settingsFrom(b.smtp, a.email) } : {}),
+          };
       const password = b.password ? String(b.password) : store.secret(a.id).password || '';
       try {
         await verifyImap(config.imap, { password });
@@ -404,6 +512,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     const a = ownAccount(userId, parts[3]);
     await svc.stopAccount(a.id);
     forgetAccessToken(a.id);
+    hosted?.forget(a.id);
     const ids = cache.allOf(a.id).map((m) => m.id);
     const folders = cache.folders(a.id).filter((f) => !f.special).map(clientFolder);
     store.removeAccount(a.id);
@@ -531,12 +640,14 @@ server.requestTimeout = 180_000;
 
 svc.startAll();
 outbox.start();
+hosted?.syncAll();
 server.listen(PORT, HOST, () => console.log(`Mboux Mail server on http://localhost:${PORT}`));
 
 async function shutdown() {
   server.close();
   outbox.stop();
   await Promise.race([svc.stopAll(), new Promise((r) => setTimeout(r, 3000))]);
+  hosted?.close();
   db.close();
   process.exit(0);
 }
