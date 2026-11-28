@@ -250,9 +250,11 @@ export class AccountWorker {
       if (Date.now() - this.lastFull > FULL_RESYNC_MS) return this.fullSync();
       // INBOX is normally kept current by IDLE; this catches servers (or moments) where IDLE said nothing.
       const inbox = this.host.cache.folder(this.accountId, 'INBOX');
-      if (c.mailbox && c.mailbox.path === 'INBOX') await c.noop().catch(() => undefined);
-      const next = c.mailbox && c.mailbox.path === 'INBOX' ? c.mailbox.uidNext : (await c.status('INBOX', { uidNext: true }).catch(() => null))?.uidNext;
-      if (inbox && next && next !== inbox.uidnext) await this.syncFolder(c, 'INBOX');
+      const selected = c.mailbox && c.mailbox.path === 'INBOX';
+      if (selected) await c.noop().catch(() => undefined);
+      // The selected INBOX's uidNext can be out of date (see syncFolder), so then it's simply looked at again.
+      const next = selected ? null : (await c.status('INBOX', { uidNext: true }).catch(() => null))?.uidNext;
+      if (inbox && (selected || (next && next !== inbox.uidnext))) await this.syncFolder(c, 'INBOX');
       for (const f of this.host.cache.folders(this.accountId)) {
         if (f.path === 'INBOX') continue;
         const st = await c.status(f.path, { uidNext: true, uidValidity: true, highestModseq: true }).catch(() => null);
@@ -348,12 +350,19 @@ export class AccountWorker {
           range = `${Math.max(1, mb.exists - n + 1)}:*`;
           byUid = false;
         }
-      } else if (mb.uidNext > (f.uidnext ?? 0)) {
+      } else if (mb.uidNext > (f.uidnext ?? 0) || mb.exists > 0) {
+        // Not uidNext alone: while a folder stays selected (INBOX does, for IDLE), many servers, Dovecot among them,
+        // announce new mail with a bare "* n EXISTS", and imapflow's uidNext only moves once it sees a new UID.
+        // When nothing is new, this fetches just the newest message's envelope, which the filter below skips.
         range = `${f.uidnext ?? 1}:*`;
       }
+      let seenUid = 0;
       if (range) {
         const got: FetchMessageObject[] = [];
-        for await (const m of c.fetch(range, QUERY, { uid: byUid })) if (!known.has(m.uid) && (first || m.uid >= (f.uidnext ?? 0))) got.push(m);
+        for await (const m of c.fetch(range, QUERY, { uid: byUid })) {
+          seenUid = Math.max(seenUid, m.uid);
+          if (!known.has(m.uid) && (first || m.uid >= (f.uidnext ?? 0))) got.push(m);
+        }
         got.sort((x, y) => y.uid - x.uid);
         const prefetch = first ? (path === 'INBOX' ? N_PREFETCH : 20) : 50;
         let i = 0;
@@ -385,7 +394,7 @@ export class AccountWorker {
 
       cache.setFolderSync(a.id, path, {
         uidvalidity,
-        uidnext: mb.uidNext,
+        uidnext: Math.max(mb.uidNext || 0, seenUid + 1, f.uidnext ?? 0),
         modseq: mb.highestModseq !== undefined ? String(mb.highestModseq) : null,
       });
     } finally {
