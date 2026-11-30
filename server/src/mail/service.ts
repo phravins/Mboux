@@ -96,13 +96,22 @@ export class MailService implements WorkerHost {
   /* Which account a new message is sent from: the one it names, the one whose address it's from, or the first. */
   accountFor(userId: string, m: Pick<Message, 'accountId' | 'from'>): Account {
     const list = this.store.accountsOf(userId);
+    const from = m.from?.email?.toLowerCase() ?? '';
     const a =
       list.find((x) => x.id === m.accountId) ??
-      list.find((x) => x.email === m.from?.email?.toLowerCase()) ??
+      list.find((x) => x.email === from) ??
+      // An alias, relay or custom-domain address of a hosted mailbox: sent from that mailbox.
+      list.find((x) => !!from && this.sendsAs(x, from)) ??
       list.find((x) => x.email === this.store.userState(userId).settings.defaultFrom) ??
       list[0];
     if (!a) throw new Error('Connect a mail account first.');
     return a;
+  }
+
+  /* Whether mail from this account may carry `email` as its From address. */
+  sendsAs(a: Account, email: string): boolean {
+    const e = email.toLowerCase();
+    return e === a.email || (!!a.config.hosted && this.hosted?.dir.ownerOf(e) === a.email);
   }
 
   private problem(userId: string, what: string, e: unknown, resync: { accountId: string; path: string }[] = []) {

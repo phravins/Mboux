@@ -18,6 +18,7 @@ import { categoryOf } from './util';
 import { MenuProvider, useMenu } from './Menu';
 import { INCOMING, KNOWN_PEOPLE, seedState } from './seed';
 import { displayName, quote } from './util';
+import { useMailServer } from './mailserver';
 import { MbouxLogo, IPlusRing, IAppGrid, IGear, IUndo, IReply, IReplyAll, IForward, IFlag, IMarkUnread, IFolderMove, IArchive, IJunkBox, ITrash, ICleanup, IViewColumns, IViewList } from '../Icons';
 
 interface Toast {
@@ -652,18 +653,31 @@ function MailInner({
 
   // Addresses you can send from: your own, extra addresses, private relay addresses and your domain.
   const accounts: AccountSummary[] = useMemo(() => state.accounts ?? [], [state.accounts]);
+  // Mailboxes on this Mboux server's own mail service: their extra addresses, storage and custom domain.
+  const mailServer = useMailServer(token, [state.profile, state.accounts]);
   const fromOptions = useMemo<Person[]>(() => {
     const pf = state.profile;
     const name = `${pf.firstName} ${pf.lastName}`.trim() || me.name;
-    // Connected: each mail account you added.
-    if (token) return accounts.length ? accounts.map((a) => ({ name: a.name || name, email: a.email })) : [{ name, email: me.email }];
+    // Connected: each mail account you added, and a hosted mailbox's own extra addresses.
+    if (token) {
+      const own = accounts.length ? accounts.map((a) => ({ name: a.name || name, email: a.email })) : [{ name, email: me.email }];
+      const extra = (mailServer?.mailboxes ?? []).flatMap((mb) =>
+        mb.addresses
+          .filter((x) => x.active)
+          .map((x) => ({
+            name: x.kind === 'relay' ? pf.hidden.find((h) => h.address === x.address)?.label || name : accounts.find((a) => a.id === mb.accountId)?.name || name,
+            email: x.address,
+          })),
+      );
+      return [...own, ...extra.filter((x) => !own.some((o) => o.email === x.email))];
+    }
     return [
       { name, email: me.email },
       ...pf.aliases.filter((a) => a.enabled).map((a) => ({ name, email: a.address })),
       ...(pf.domain?.verified ? pf.domain.addresses.map((e) => ({ name, email: e })) : []),
       ...(pf.plan !== 'free' ? pf.hidden.filter((h) => h.active).map((h) => ({ name: h.label, email: h.address })) : []),
     ];
-  }, [state.profile, me, token, accounts]);
+  }, [state.profile, me, token, accounts, mailServer]);
 
   /* ---------- compose / send ---------- */
   const sigBlock = () => (state.settings.signature.trim() ? `\n\n${state.settings.signature.trim()}` : '');
@@ -1410,6 +1424,7 @@ function MailInner({
           onRemoveVip={(email) => dispatch({ type: 'vip', email })}
           token={token}
           accounts={accounts}
+          hosted={!!mailServer?.mailboxes.length}
           onAddAccount={() => {
             setSettingsOpen(false);
             setAddingAccount(true);
@@ -1463,6 +1478,7 @@ function MailInner({
           state={state}
           me={me}
           token={token}
+          mailServer={mailServer}
           onPatch={(patch) => dispatch({ type: 'profile', patch })}
           onRename={onRename}
           onClose={() => setProfileOpen(false)}

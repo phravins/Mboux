@@ -189,7 +189,7 @@ docker compose up -d --build
 docker compose exec mboux npm run mail -- add you@example.com --name "Your Name"
 ```
 
-Then sign in with that address through **Other Mail**. The app's aliases, Hide My Address, custom domain, blocked
+Then sign in with that address through **Mboux Mail** (or let people create their own with `MAIL_SIGNUP=open`). The app's aliases, Hide My Address, custom domain, blocked
 senders, rules, forwarding and auto-reply now work on the server itself, for every mail app. Spam lands in Junk,
 viruses are refused, and moving mail in or out of Junk trains the spam filter.
 **[mailserver/README.md](mailserver/README.md)** covers DNS records, certificates, ports, settings and backups.

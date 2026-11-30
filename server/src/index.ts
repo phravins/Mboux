@@ -297,10 +297,24 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       const userId = requireUser(req, url);
       const h = requireHosting();
       const a = h.hostedAccounts(userId)[0];
-      const d = a ? h.dir.ownedDomain(a.email) : null;
+      if (!a) throw new HttpError(404, 'That account is not a mailbox on this server.');
+      const b = await readBody(req);
+      // The domain the app just added may not have reached the directory yet: claim it now.
+      const asked = String(b.name ?? '').trim().toLowerCase();
+      let d = h.dir.ownedDomain(a.email);
+      if (asked && d?.name !== asked) {
+        if (!h.isCustomDomainName(asked)) throw new HttpError(400, `${asked} can't be used as a custom domain here.`);
+        try {
+          h.dir.releaseDomains(a.email, asked);
+          d = h.claimDomain(asked, a.email);
+        } catch (e) {
+          if (e instanceof DirectoryError) throw new HttpError(409, e.message);
+          throw e;
+        }
+      }
       if (!d) throw new HttpError(404, 'Add a custom domain first.');
       const r = await h.checkDomain(d.name);
-      h.schedule(userId, 0);
+      // The app saves the result in the profile; the next sync then puts the domain's addresses in place.
       return send(req, res, 200, { name: d.name, active: r.ok, ...(r.ok ? {} : { problem: r.why }), records: h.records(d.name) });
     }
 

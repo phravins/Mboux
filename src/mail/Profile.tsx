@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Alias, HiddenAddress, MailState, Plan, Person, Profile as ProfileT } from './types';
 import { IBack, IClose, ICheck, IPlus, MbouxLogo } from '../Icons';
-import { endSessions, listSessions, type RemoteSession } from '../api';
+import { changeMailPassword, checkCustomDomain, endSessions, listSessions, type HostedMailbox, type MailServerInfo, type RemoteSession } from '../api';
 import { uid } from './reducer';
 import { fileSize, initials } from './util';
 
@@ -20,7 +20,7 @@ const ALIAS_COLOURS = ['#007aff', '#34c759', '#ff9500', '#ff3b30', '#af52de', '#
 const WORDS_A = ['sunny', 'quiet', 'brave', 'misty', 'swift', 'amber', 'silver', 'cosmic', 'velvet', 'lucky', 'gentle', 'bright'];
 const WORDS_B = ['meadow', 'harbor', 'falcon', 'maple', 'comet', 'river', 'pebble', 'lantern', 'willow', 'ember', 'canyon', 'otter'];
 const pick = <T,>(a: T[]) => a[Math.floor(Math.random() * a.length)];
-const randomRelay = () => `${pick(WORDS_A)}_${pick(WORDS_B)}_${Math.floor(10 + Math.random() * 89)}@${RELAY_DOMAIN}`;
+const randomRelay = (domain = RELAY_DOMAIN) => `${pick(WORDS_A)}_${pick(WORDS_B)}_${Math.floor(10 + Math.random() * 89)}@${domain}`;
 
 export function ProfileAvatar({ profile, me, size = 32 }: { profile: ProfileT; me: Person; size?: number }) {
   if (profile.photo)
@@ -72,6 +72,8 @@ interface Props {
   state: MailState;
   me: Person;
   token?: string;
+  /* This Mboux server's own mail service, when the person has a mailbox on it. */
+  mailServer?: MailServerInfo | null;
   onPatch: (patch: Partial<ProfileT>) => void;
   onRename: (name: string) => void;
   onClose: () => void;
@@ -89,6 +91,11 @@ export default function Profile(p: Props) {
   const [sheet, setSheet] = useState<Sheet>(null);
   const plan = PLANS.find((x) => x.id === pf.plan) ?? PLANS[0];
   const paid = pf.plan !== 'free';
+  // A mailbox on this Mboux server: its addresses, storage and domain are real, so those cards show.
+  const hosted = p.mailServer?.mailboxes[0] ?? null;
+  const ownMail = !p.token || !!hosted;
+  const domain = p.mailServer?.domain ?? MAIL_DOMAIN;
+  const relayDomain = p.mailServer?.relayDomain ?? RELAY_DOMAIN;
 
   const close = () => {
     setClosing(true);
@@ -106,6 +113,11 @@ export default function Profile(p: Props) {
 
   /* ---- storage ---- */
   const usage = useMemo(() => {
+    // A hosted mailbox: what the mail server counts, against its real limit.
+    if (hosted?.quota) {
+      const used = hosted.quota.used;
+      return { mailBytes: used, photos: 0, docs: 0, backups: 0, total: hosted.quota.limit || 0, used };
+    }
     const mailBytes = p.state.messages.reduce(
       (n, m) => n + 2048 + m.body.length * 2 + (m.attachments ?? []).reduce((a, x) => a + x.size, 0),
       0,
@@ -115,8 +127,9 @@ export default function Profile(p: Props) {
     const backups = 0.21 * 1024 ** 3;
     const total = plan.gb * 1024 ** 3;
     return { mailBytes, photos, docs, backups, total, used: mailBytes + photos + docs + backups };
-  }, [p.state.messages, plan.gb]);
-  const pct = (b: number) => `${Math.max(0.4, (b / usage.total) * 100)}%`;
+  }, [p.state.messages, plan.gb, hosted]);
+  const pct = (b: number) => `${usage.total ? Math.max(0.4, (b / usage.total) * 100) : 0.4}%`;
+  const totalLabel = hosted?.quota ? (usage.total ? fileSize(usage.total) : '') : plan.gb >= 1000 ? `${plan.gb / 1000} TB` : `${plan.gb} GB`;
 
   return (
     <div className={`profile-layer ${closing ? 'closing' : ''}`} role="dialog" aria-modal="true" aria-label="Account settings">
@@ -143,28 +156,36 @@ export default function Profile(p: Props) {
             </button>
             <h1>{fullName}</h1>
             <div className="pf-email">{p.me.email}</div>
-            {!p.token && <div className={`pf-badge ${paid ? 'plus' : ''}`}>{paid ? `${plan.name} subscriber` : 'Free account'}</div>}
+            {ownMail && <div className={`pf-badge ${paid ? 'plus' : ''}`}>{paid ? `${plan.name} subscriber` : 'Free account'}</div>}
           </section>
 
           <div className="pf-grid">
-            {!p.token && (
+            {ownMail && (
             <>
             {/* ---------- Storage ---------- */}
             <Card title="Storage" wide action={<button className="pf-link" onClick={() => setSheet('plan')}>Manage</button>}>
               <div className="pf-storage-line">
-                <strong>{fileSize(usage.used)}</strong> of {plan.gb >= 1000 ? `${plan.gb / 1000} TB` : `${plan.gb} GB`} used
+                <strong>{fileSize(usage.used)}</strong> {totalLabel ? `of ${totalLabel} used` : 'used, no limit'}
               </div>
               <div className="pf-storage-bar" aria-hidden>
                 <span className="s-mail" style={{ width: pct(usage.mailBytes) }} />
-                <span className="s-photos" style={{ width: pct(usage.photos) }} />
-                <span className="s-docs" style={{ width: pct(usage.docs) }} />
-                <span className="s-backups" style={{ width: pct(usage.backups) }} />
+                {!hosted && (
+                  <>
+                    <span className="s-photos" style={{ width: pct(usage.photos) }} />
+                    <span className="s-docs" style={{ width: pct(usage.docs) }} />
+                    <span className="s-backups" style={{ width: pct(usage.backups) }} />
+                  </>
+                )}
               </div>
               <ul className="pf-legend">
                 <li><i className="s-mail" /> Mail <em>{fileSize(usage.mailBytes)}</em></li>
-                <li><i className="s-photos" /> Photos <em>{fileSize(usage.photos)}</em></li>
-                <li><i className="s-docs" /> Documents <em>{fileSize(usage.docs)}</em></li>
-                <li><i className="s-backups" /> Backups <em>{fileSize(usage.backups)}</em></li>
+                {!hosted && (
+                  <>
+                    <li><i className="s-photos" /> Photos <em>{fileSize(usage.photos)}</em></li>
+                    <li><i className="s-docs" /> Documents <em>{fileSize(usage.docs)}</em></li>
+                    <li><i className="s-backups" /> Backups <em>{fileSize(usage.backups)}</em></li>
+                  </>
+                )}
               </ul>
             </Card>
 
@@ -202,16 +223,27 @@ export default function Profile(p: Props) {
               pf={pf}
               me={p.me}
               token={p.token}
+              hosted={hosted}
               onPatch={p.onPatch}
               onToast={p.onToast}
               onSignOut={p.onSignOut}
             />
 
-            {!p.token && (
+            {ownMail && (
               <>
-                <Aliases pf={pf} onPatch={p.onPatch} onToast={p.onToast} />
-                <HideMyAddress pf={pf} paid={paid} onPatch={p.onPatch} onToast={p.onToast} onUpgrade={() => setSheet('plan')} />
-                <CustomDomain pf={pf} me={p.me} paid={paid} onPatch={p.onPatch} onToast={p.onToast} onUpgrade={() => setSheet('plan')} />
+                <Aliases pf={pf} domain={domain} onPatch={p.onPatch} onToast={p.onToast} />
+                <HideMyAddress pf={pf} paid={paid} relayDomain={relayDomain} onPatch={p.onPatch} onToast={p.onToast} onUpgrade={() => setSheet('plan')} />
+                <CustomDomain
+                  pf={pf}
+                  me={hosted ? { name: p.me.name, email: hosted.address } : p.me}
+                  paid={paid}
+                  domain={domain}
+                  token={p.token}
+                  hosted={hosted}
+                  onPatch={p.onPatch}
+                  onToast={p.onToast}
+                  onUpgrade={() => setSheet('plan')}
+                />
               </>
             )}
 
@@ -342,6 +374,7 @@ function Security({
   pf,
   me,
   token,
+  hosted,
   onPatch,
   onToast,
   onSignOut,
@@ -349,6 +382,7 @@ function Security({
   pf: ProfileT;
   me: Person;
   token?: string;
+  hosted?: HostedMailbox | null;
   onPatch: (p: Partial<ProfileT>) => void;
   onToast: (t: string) => void;
   onSignOut: () => void;
@@ -381,12 +415,15 @@ function Security({
         <div>
           <div className="pf-item-title">Signing in</div>
           <div className="pf-item-sub">
-            {token
-              ? 'You sign in with your mail account. Its password or app password is kept encrypted on your Mboux server.'
-              : 'This sample mailbox is kept in this browser only.'}
+            {hosted
+              ? `You sign in with your Mboux address, ${hosted.address}, and its password. Use the same in other mail apps.`
+              : token
+                ? 'You sign in with your mail account. Its password or app password is kept encrypted on your Mboux server.'
+                : 'This sample mailbox is kept in this browser only.'}
           </div>
         </div>
       </div>
+      {hosted && token && <ChangePassword token={token} mailbox={hosted} onToast={onToast} />}
 
       <button
         className="pf-btn danger"
@@ -402,14 +439,63 @@ function Security({
   );
 }
 
+/* A hosted mailbox's password, changed on the mail server itself. */
+function ChangePassword({ token, mailbox, onToast }: { token: string; mailbox: HostedMailbox; onToast: (t: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [f, setF] = useState({ current: '', next: '', again: '' });
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  if (!open)
+    return (
+      <button className="pf-btn" style={{ marginRight: 8 }} onClick={() => setOpen(true)}>
+        Change Password
+      </button>
+    );
+  return (
+    <form
+      className="pf-form pf-add"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (f.next.length < 8) return setErr('Choose a password of at least 8 characters.');
+        if (f.next !== f.again) return setErr('The new passwords are different.');
+        setBusy(true);
+        setErr('');
+        try {
+          await changeMailPassword(token, f.current, f.next, mailbox.accountId);
+          onToast('Password changed. Use the new one in your other mail apps too');
+          setF({ current: '', next: '', again: '' });
+          setOpen(false);
+        } catch (x) {
+          setErr((x as Error).message);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <input type="password" placeholder="Current password" autoComplete="current-password" value={f.current} onChange={(e) => setF({ ...f, current: e.target.value })} aria-label="Current password" required />
+      <input type="password" placeholder="New password" autoComplete="new-password" value={f.next} onChange={(e) => setF({ ...f, next: e.target.value })} aria-label="New password" required />
+      <input type="password" placeholder="New password again" autoComplete="new-password" value={f.again} onChange={(e) => setF({ ...f, again: e.target.value })} aria-label="New password again" required />
+      {err && <div className="pf-error">{err}</div>}
+      <div className="pf-actions">
+        <button type="button" className="pf-btn" onClick={() => (setOpen(false), setErr(''))}>
+          Cancel
+        </button>
+        <button className="pf-btn primary" disabled={busy}>
+          Change Password
+        </button>
+      </div>
+    </form>
+  );
+}
+
 /* ---------------- Extra email addresses ---------------- */
-function Aliases({ pf, onPatch, onToast }: { pf: ProfileT; onPatch: (p: Partial<ProfileT>) => void; onToast: (t: string) => void }) {
+function Aliases({ pf, domain, onPatch, onToast }: { pf: ProfileT; domain: string; onPatch: (p: Partial<ProfileT>) => void; onToast: (t: string) => void }) {
   const [adding, setAdding] = useState(false);
   const [local, setLocal] = useState('');
   const [label, setLabel] = useState('');
   const [colour, setColour] = useState(ALIAS_COLOURS[0]);
   const [err, setErr] = useState('');
-  const full = `${local.toLowerCase()}@${MAIL_DOMAIN}`;
+  const full = `${local.toLowerCase()}@${domain}`;
 
   const add = (e: React.FormEvent) => {
     e.preventDefault();
@@ -464,7 +550,7 @@ function Aliases({ pf, onPatch, onToast }: { pf: ProfileT; onPatch: (p: Partial<
         <form className="pf-form pf-add" onSubmit={add}>
           <div className="pf-addr">
             <input autoFocus placeholder="name" value={local} onChange={(e) => setLocal(e.target.value.replace(/\s/g, ''))} aria-label="New address" />
-            <span>@{MAIL_DOMAIN}</span>
+            <span>@{domain}</span>
           </div>
           <input placeholder="Label (for example Shopping)" value={label} onChange={(e) => setLabel(e.target.value)} maxLength={30} aria-label="Label" />
           <div className="pf-colours" role="radiogroup" aria-label="Colour">
@@ -493,12 +579,14 @@ function Aliases({ pf, onPatch, onToast }: { pf: ProfileT; onPatch: (p: Partial<
 function HideMyAddress({
   pf,
   paid,
+  relayDomain,
   onPatch,
   onToast,
   onUpgrade,
 }: {
   pf: ProfileT;
   paid: boolean;
+  relayDomain: string;
   onPatch: (p: Partial<ProfileT>) => void;
   onToast: (t: string) => void;
   onUpgrade: () => void;
@@ -566,7 +654,7 @@ function HideMyAddress({
             >
               <div className="pf-generated">
                 <span className="mono">{draft.address}</span>
-                <button type="button" className="pf-link" onClick={() => setDraft({ ...draft, address: randomRelay() })}>
+                <button type="button" className="pf-link" onClick={() => setDraft({ ...draft, address: randomRelay(relayDomain) })}>
                   Use different address
                 </button>
               </div>
@@ -582,7 +670,7 @@ function HideMyAddress({
           ) : (
             <button
               className="pf-btn"
-              onClick={() => setDraft({ id: uid(), address: randomRelay(), label: '', note: '', active: true, created: Date.now() })}
+              onClick={() => setDraft({ id: uid(), address: randomRelay(relayDomain), label: '', note: '', active: true, created: Date.now() })}
             >
               <IPlus size={14} /> Create New Address
             </button>
@@ -598,6 +686,9 @@ function CustomDomain({
   pf,
   me,
   paid,
+  domain,
+  token,
+  hosted,
   onPatch,
   onToast,
   onUpgrade,
@@ -605,6 +696,10 @@ function CustomDomain({
   pf: ProfileT;
   me: Person;
   paid: boolean;
+  domain: string;
+  token?: string;
+  /* With a mailbox on this Mboux server, the records and the check are real. */
+  hosted?: HostedMailbox | null;
   onPatch: (p: Partial<ProfileT>) => void;
   onToast: (t: string) => void;
   onUpgrade: () => void;
@@ -613,7 +708,16 @@ function CustomDomain({
   const [err, setErr] = useState('');
   const [checking, setChecking] = useState(false);
   const [addr, setAddr] = useState('');
+  const [problem, setProblem] = useState('');
   const d = pf.domain;
+  const real = !!hosted && !!token;
+  const records = real && d && hosted!.customDomain?.name === d.name ? hosted!.customDomain.records : null;
+  // "example.com" → "@", "sig1._domainkey.example.com" → "sig1._domainkey"
+  const shortName = (n: string) => (d && n === d.name ? '@' : d && n.endsWith(`.${d.name}`) ? n.slice(0, -d.name.length - 1) : n);
+  const verified = (x: NonNullable<ProfileT['domain']>) => {
+    onPatch({ domain: { ...x, verified: true, addresses: x.addresses.length ? x.addresses : [`${me.email.split('@')[0]}@${x.name}`] } });
+    onToast(`${x.name} is verified`);
+  };
 
   return (
     <Card title="Custom Email Domain">
@@ -668,22 +772,54 @@ function CustomDomain({
                   </tr>
                 </thead>
                 <tbody>
-                  <tr><td>MX</td><td>@</td><td className="mono">10 mx01.mail.{MAIL_DOMAIN}.</td></tr>
-                  <tr><td>MX</td><td>@</td><td className="mono">10 mx02.mail.{MAIL_DOMAIN}.</td></tr>
-                  <tr><td>TXT</td><td>@</td><td className="mono">v=spf1 include:spf.{MAIL_DOMAIN} ~all</td></tr>
-                  <tr><td>CNAME</td><td>sig1._domainkey</td><td className="mono">sig1.dkim.{d.name}.at.{MAIL_DOMAIN}.</td></tr>
+                  {real ? (
+                    records ? (
+                      records.map((r) => (
+                        <tr key={`${r.type} ${r.name}`} title={r.purpose}>
+                          <td>{r.type}</td>
+                          <td>{shortName(r.name)}</td>
+                          <td className="mono">{r.value}</td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr>
+                        <td colSpan={3} className="pf-muted">Getting the records…</td>
+                      </tr>
+                    )
+                  ) : (
+                    <>
+                      <tr><td>MX</td><td>@</td><td className="mono">10 mx01.mail.{domain}.</td></tr>
+                      <tr><td>MX</td><td>@</td><td className="mono">10 mx02.mail.{domain}.</td></tr>
+                      <tr><td>TXT</td><td>@</td><td className="mono">v=spf1 include:spf.{domain} ~all</td></tr>
+                      <tr><td>CNAME</td><td>sig1._domainkey</td><td className="mono">sig1.dkim.{d.name}.at.{domain}.</td></tr>
+                    </>
+                  )}
                 </tbody>
               </table>
+              {problem && <div className="pf-error">{problem}</div>}
               <button
                 className="pf-btn primary"
                 disabled={checking}
-                onClick={() => {
+                onClick={async () => {
                   setChecking(true);
-                  window.setTimeout(() => {
+                  setProblem('');
+                  if (!real) {
+                    window.setTimeout(() => {
+                      setChecking(false);
+                      verified(d);
+                    }, 1600);
+                    return;
+                  }
+                  try {
+                    // The mail server looks the domain up in DNS for real.
+                    const r = await checkCustomDomain(token!, d.name);
+                    if (r.active) verified(d);
+                    else setProblem(r.problem || 'The records aren’t there yet.');
+                  } catch (x) {
+                    setProblem((x as Error).message);
+                  } finally {
                     setChecking(false);
-                    onPatch({ domain: { ...d, verified: true, addresses: d.addresses.length ? d.addresses : [`${me.email.split('@')[0]}@${d.name}`] } });
-                    onToast(`${d.name} is verified`);
-                  }, 1600);
+                  }
                 }}
               >
                 {checking ? 'Checking records…' : 'Check Records'}

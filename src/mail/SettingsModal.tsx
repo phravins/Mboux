@@ -72,6 +72,8 @@ interface Props {
   /* Signed in with real mailboxes. */
   token?: string;
   accounts?: AccountSummary[];
+  /* One of them is a mailbox on this Mboux server, whose forwarding runs on the server. */
+  hosted?: boolean;
   onAddAccount?: () => void;
   onOpenProfile: () => void;
   onOpenCleanup: () => void;
@@ -105,7 +107,7 @@ export default function SettingsModal(p: Props) {
             <IClose size={18} />
           </button>
           <ul>
-            {SECTIONS.filter(([id]) => !(p.token && id === 'forwarding')).map(([id, name, icon]) => (
+            {SECTIONS.filter(([id]) => !(p.token && !p.hosted && id === 'forwarding')).map(([id, name, icon]) => (
               <li key={id}>
                 <button className={sec === id ? 'on' : ''} onClick={() => setSec(id)} aria-current={sec === id}>
                   <span className="is-icon">{icon}</span>

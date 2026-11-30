@@ -8,6 +8,8 @@ export interface Health {
   ok: boolean;
   oauth: { google: boolean; microsoft: boolean };
   providers: { id: Provider; label: string; auth: 'password' | 'oauth'; domains: string[]; help?: { text: string; url: string } }[];
+  /* Present when this Mboux server hosts mail itself (Postfix, Dovecot, Rspamd, ClamAV). */
+  mail?: { domain: string; relayDomain: string; hostname: string; signup: 'open' | 'closed' };
 }
 
 let health: Promise<Health | null> | null = null;
@@ -82,6 +84,10 @@ export interface ConnectRequest {
 export const connectAccount = (d: ConnectRequest, token?: string) =>
   call<{ token?: string; me?: Person; account: AccountSummary }>('POST', '/api/connect', token, d);
 
+/* A new address on this Mboux server's own mail service (when it allows sign-up). */
+export const signUp = (d: { email: string; password: string; name?: string }, token?: string) =>
+  call<{ token?: string; me?: Person; account: AccountSummary }>('POST', '/api/signup', token, d);
+
 export const redeemSignInCode = (code: string) => call<{ token: string; me: Person }>('POST', '/api/signin-code', undefined, { code });
 
 /* Google and Microsoft: off to their sign-in page; they send the browser back to /#signin=… */
@@ -119,6 +125,41 @@ export const updateAccount = (token: string, id: string, patch: { name?: string;
 export const reconnectAccount = (token: string, id: string) => call('POST', `/api/accounts/${encodeURIComponent(id)}/reconnect`, token, {});
 export const removeAccount = (token: string, id: string) =>
   call<{ ok: true; signedOut: boolean }>('DELETE', `/api/accounts/${encodeURIComponent(id)}`, token);
+
+/* ---------- the server's own mail service ---------- */
+export interface DnsRecord {
+  type: string;
+  name: string;
+  value: string;
+  purpose: string;
+}
+export interface HostedMailbox {
+  accountId: string;
+  address: string;
+  name: string;
+  quota: { used: number; limit: number | null } | null;
+  addresses: { address: string; kind: 'alias' | 'relay' | 'domain'; active: boolean }[];
+  customDomain: { name: string; active: boolean; checked: number | null; records: DnsRecord[] } | null;
+}
+export interface MailServerInfo {
+  domain: string;
+  relayDomain: string;
+  hostname: string;
+  signup: 'open' | 'closed';
+  imap: Omit<ServerSettings, 'user'>;
+  smtp: Omit<ServerSettings, 'user'>;
+  mailboxes: HostedMailbox[];
+}
+/* null when this server hosts no mail of its own. */
+export const loadMailServer = (token: string) =>
+  call<MailServerInfo>('GET', '/api/mailserver', token).catch((e) => {
+    if ((e as ApiError).status === 404) return null;
+    throw e;
+  });
+export const changeMailPassword = (token: string, current: string, password: string, account?: string) =>
+  call<{ ok: true }>('POST', '/api/mailserver/password', token, { current, password, ...(account ? { account } : {}) });
+export const checkCustomDomain = (token: string, name: string) =>
+  call<{ name: string; active: boolean; problem?: string; records: DnsRecord[] }>('POST', '/api/mailserver/domain/check', token, { name });
 
 /* ---------- mail ---------- */
 export const loadMailbox = (token: string) => call<{ me: Person; state: MailState }>('GET', '/api/mailbox', token);

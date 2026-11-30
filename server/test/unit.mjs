@@ -254,9 +254,11 @@ test('directory: aliases, relays and custom domains belong to one mailbox each',
     assert.ok(!dir.receives('family.example'));
     assert.throws(() => dir.claimDomain('family.example', 'bob@mboux.example'), /another account/);
     assert.throws(() => dir.claimDomain('mboux.example', 'bob@mboux.example'), /another account/);
+    dir.syncAliases('alice@mboux.example', 'domain', [{ address: 'me@family.example', active: true }]);
+    assert.equal(dir.ownerOf('me@family.example'), null, 'an unverified domain: its addresses can neither receive nor be sent from');
+    assert.ok(!dir.addressesOf('alice@mboux.example').includes('me@family.example'));
     dir.setDomainActive('family.example', true);
     assert.ok(dir.receives('family.example'));
-    dir.syncAliases('alice@mboux.example', 'domain', [{ address: 'me@family.example', active: true }]);
     assert.equal(dir.ownerOf('me@family.example'), 'alice@mboux.example');
     dir.releaseDomains('alice@mboux.example');
     assert.equal(dir.domain('family.example'), null);
