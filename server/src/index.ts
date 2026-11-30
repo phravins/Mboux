@@ -12,7 +12,7 @@ import { MailCache } from './mail/cache';
 import { MailService } from './mail/service';
 import { Outbox } from './send/outbox';
 import { listen, broadcast } from './events';
-import { HttpError, send, readBody, readRaw, tokenOf, contentDisposition } from './http';
+import { HttpError, send, readBody, readRaw, tokenOf, contentDisposition, clientIp } from './http';
 import { discover } from './accounts/discover';
 import { PRESETS, presetConfig, type AccountConfig, type ServerSettings } from './accounts/providers';
 import { verifyImap, verifySmtp, rememberAccessToken, forgetAccessToken, AuthProblem } from './accounts/connection';
@@ -200,7 +200,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     }
 
     case 'POST /api/connect': {
-      if (!allowSignIn(req.socket.remoteAddress || '')) throw new HttpError(429, 'Too many sign-in attempts. Wait a minute and try again.');
+      if (!allowSignIn(clientIp(req))) throw new HttpError(429, 'Too many sign-in attempts. Wait a minute and try again.');
       const b = await readBody(req);
       const email = String(b.email ?? '').trim().toLowerCase();
       const password = String(b.password ?? '');
@@ -239,7 +239,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     /* ---------- a new address on this server ---------- */
     case 'POST /api/signup': {
       const h = requireHosting();
-      if (!allowSignIn(req.socket.remoteAddress || '')) throw new HttpError(429, 'Too many attempts. Wait a minute and try again.');
+      if (!allowSignIn(clientIp(req))) throw new HttpError(429, 'Too many attempts. Wait a minute and try again.');
       if (h.cfg.signup !== 'open') throw new HttpError(403, 'New addresses on this server are created by whoever runs it.');
       const b = await readBody(req);
       const email = addressFor(h.cfg, String(b.email ?? b.local ?? ''));
@@ -276,7 +276,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     case 'POST /api/mailserver/password': {
       const userId = requireUser(req, url);
       const h = requireHosting();
-      if (!allowSignIn(req.socket.remoteAddress || '')) throw new HttpError(429, 'Too many attempts. Wait a minute and try again.');
+      if (!allowSignIn(clientIp(req))) throw new HttpError(429, 'Too many attempts. Wait a minute and try again.');
       const b = await readBody(req);
       const a = b.account ? ownAccount(userId, String(b.account)) : h.hostedAccounts(userId)[0];
       if (!a || !a.config.hosted) throw new HttpError(404, 'That account is not a mailbox on this server.');
@@ -629,7 +629,7 @@ async function staticFile(req: http.IncomingMessage, res: http.ServerResponse, u
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', 'http://localhost');
-  const ip = req.socket.remoteAddress || 'unknown';
+  const ip = clientIp(req);
   try {
     if (url.pathname.startsWith('/api/')) {
       if (!allow(ip)) throw new HttpError(429, 'Too many requests. Please slow down.');

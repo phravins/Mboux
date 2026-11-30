@@ -50,6 +50,27 @@ export async function readBody(req: http.IncomingMessage, max = 5 * 1024 * 1024)
   }
 }
 
+/* Proxies in front of Mboux (TRUSTED_PROXIES, comma-separated addresses), whose X-Forwarded-For says who connected. */
+const trusted = new Set(
+  String(process.env.TRUSTED_PROXIES || '')
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
+const bare = (ip: string) => ip.replace(/^::ffff:/i, '');
+
+/* The address of whoever made the request: the socket's, or, behind a trusted proxy, the one it adds to
+   X-Forwarded-For (the last entry; anything before it came from the client and can't be believed). */
+export function clientIp(req: http.IncomingMessage): string {
+  const ip = bare(req.socket.remoteAddress || '');
+  if (!trusted.has(ip)) return ip || 'unknown';
+  const xff = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return bare(xff[xff.length - 1] || ip);
+}
+
 export function tokenOf(req: http.IncomingMessage, url: URL): string | undefined {
   const h = req.headers.authorization;
   if (h && h.startsWith('Bearer ')) return h.slice(7);

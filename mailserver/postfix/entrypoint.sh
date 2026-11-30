@@ -24,4 +24,6 @@ fi
 # The queue lives in a volume: make sure its owners and modes are what Postfix expects.
 postfix set-permissions >/dev/null 2>&1 || true
 postfix check
+# Picks up the certificate Caddy obtains, and each renewal, without a restart.
+/usr/local/bin/mboux-tls-watch.sh postfix reload &
 exec postfix start-fg

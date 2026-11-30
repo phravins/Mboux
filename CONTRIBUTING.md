@@ -144,6 +144,8 @@ npm run test:unit      # fast unit tests
 npm run test:server    # end-to-end against GreenMail (needs Docker)
 ```
 
+GitHub Actions runs these, and `npm run test:mailserver` (the hosted mail server end to end), on every pull request.
+
 `test:server` starts its own GreenMail container (`mboux-smoke-greenmail`, ports 3143 and 3025) unless one is already listening, and removes it afterwards. Set `SMOKE_KEEP=1` to leave it running so you can inspect the mailbox after a failure.
 
 When you fix a bug, please add a test that would have caught it. Parsing and mapping logic belongs in `unit.mjs`. Behaviour that involves a real IMAP/SMTP conversation belongs in `smoke.mjs`.

@@ -1,0 +1,59 @@
+# Checks every pull request, and every push to main.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Type-check and build the web app and the server
+        run: npm run build
+      - run: npm run test:unit
+
+  greenmail:
+    name: End-to-end (GreenMail)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build:server
+      - name: Real IMAP/SMTP against GreenMail in Docker
+        run: npm run test:server
+
+  mailserver:
+    name: End-to-end (own mail server)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Postfix, Dovecot, Rspamd, ClamAV, Caddy and Unbound in Docker, with the app image built from the Dockerfile
+        run: npm run test:mailserver

@@ -318,3 +318,14 @@ test('hosted: discovery, sign-up addresses and DNS checks', async () => {
     t.done();
   }
 });
+
+test('client address: X-Forwarded-For counts only from a trusted proxy, and only its own entry', async () => {
+  process.env.TRUSTED_PROXIES = '172.31.25.70';
+  const { clientIp } = await load('http.js');
+  const req = (remote, xff) => ({ socket: { remoteAddress: remote }, headers: xff ? { 'x-forwarded-for': xff } : {} });
+  assert.equal(clientIp(req('203.0.113.9')), '203.0.113.9');
+  assert.equal(clientIp(req('203.0.113.9', '1.2.3.4')), '203.0.113.9', 'a client can’t claim another address');
+  assert.equal(clientIp(req('::ffff:172.31.25.70', '198.51.100.7')), '198.51.100.7');
+  assert.equal(clientIp(req('172.31.25.70', '1.2.3.4, 198.51.100.7')), '198.51.100.7', 'what the client sent before the proxy’s entry is ignored');
+  assert.equal(clientIp(req('172.31.25.70')), '172.31.25.70');
+});

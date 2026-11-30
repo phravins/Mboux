@@ -12,6 +12,6 @@ RUN apt-get update \
  && install -d -o 1000 -g 2525 -m 2750 /var/lib/mboux/directory
 COPY postfix/main.cf postfix/master.cf /etc/postfix/
 COPY postfix/sqlite/ /etc/postfix/sqlite/
-COPY common/mboux-tls.sh common/wait-for-directory.sh postfix/entrypoint.sh /usr/local/bin/
+COPY common/mboux-tls.sh common/mboux-tls-watch.sh common/wait-for-directory.sh postfix/entrypoint.sh /usr/local/bin/
 EXPOSE 25 465 587
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
