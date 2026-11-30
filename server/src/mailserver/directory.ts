@@ -319,17 +319,29 @@ export class Directory {
     });
   }
 
-  /* The mailbox that receives mail sent to `address` (itself, or the one an alias points at). */
+  /* The mailbox that receives mail sent to `address` (itself, or the one an alias points at), and may send as it.
+     Like Postfix's queries, an address at a domain that isn't switched on (an unverified custom domain) has none. */
   ownerOf(address: string): string | null {
     const a = address.toLowerCase();
     if (this.get('SELECT 1 FROM mailboxes WHERE address = ? AND active = 1', a)) return a;
-    return this.get<{ mailbox: string }>('SELECT mailbox FROM aliases WHERE address = ? AND active = 1', a)?.mailbox ?? null;
+    return (
+      this.get<{ mailbox: string }>(
+        "SELECT a.mailbox FROM aliases a JOIN domains d ON d.name = substr(a.address, instr(a.address, '@') + 1) WHERE a.address = ? AND a.active = 1 AND d.active = 1",
+        a,
+      )?.mailbox ?? null
+    );
   }
 
   /* Every address a mailbox receives at and may send from. */
   addressesOf(mailbox: string): string[] {
     const a = mailbox.toLowerCase();
-    return [a, ...this.all<{ address: string }>("SELECT address FROM aliases WHERE mailbox = ? AND active = 1 AND kind != 'system' ORDER BY address", a).map((r) => r.address)];
+    return [
+      a,
+      ...this.all<{ address: string }>(
+        "SELECT a.address FROM aliases a JOIN domains d ON d.name = substr(a.address, instr(a.address, '@') + 1) WHERE a.mailbox = ? AND a.active = 1 AND a.kind != 'system' AND d.active = 1 ORDER BY a.address",
+        a,
+      ).map((r) => r.address),
+    ];
   }
 }
 

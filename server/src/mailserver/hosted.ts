@@ -181,7 +181,9 @@ export class HostedMail {
       const patch: Partial<Profile> = {};
       if (drop.aliases.size) patch.aliases = s.profile.aliases.filter((a) => !drop.aliases.has(a.address.trim().toLowerCase()));
       if (drop.hidden.size) patch.hidden = s.profile.hidden.filter((h) => !drop.hidden.has(h.address.trim().toLowerCase()));
-      let d = domainFix !== undefined ? domainFix : s.profile.domain;
+      // Only the verified flag is put right, on the domain as the profile has it now, so addresses added
+      // meanwhile are kept.
+      let d = domainFix === undefined ? s.profile.domain : domainFix === null ? null : s.profile.domain?.name.toLowerCase() === domainFix.name ? { ...s.profile.domain, verified: domainFix.verified } : s.profile.domain;
       if (d && drop.domainAddresses.size) d = { ...d, addresses: d.addresses.filter((x) => !drop.domainAddresses.has(x.toLowerCase())) };
       if (domainFix !== undefined || drop.domainAddresses.size) patch.domain = d;
       s.profile = { ...s.profile, ...patch };
@@ -199,14 +201,14 @@ export class HostedMail {
       return undefined;
     }
     const name = d.name.trim().toLowerCase();
-    if (!/^(?!-)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$/.test(name) || name === this.cfg.domain || name === this.cfg.relayDomain || name.endsWith(`.${this.cfg.domain}`)) {
+    if (!this.isCustomDomainName(name)) {
       notes.push(`${name} can't be used as a custom domain here.`);
       return null;
     }
     this.dir.releaseDomains(owner, name);
     let row;
     try {
-      row = this.dir.claimDomain(name, owner);
+      row = this.claimDomain(name, owner);
     } catch (e) {
       if (!(e instanceof DirectoryError)) throw e;
       notes.push(e.message);
@@ -229,6 +231,19 @@ export class HostedMail {
     for (const a of [...wrong, ...r.taken, ...r.invalid]) dropAddresses.add(a);
     if (r.taken.length) notes.push(`${plural(r.taken)} already used by another account.`);
     return fix;
+  }
+
+  /* Claims a custom domain for a mailbox, and makes its DKIM key now, so the DNS records to publish include it
+     from the start. Nothing is signed with it until the domain is verified (Postfix won't let anyone send as it). */
+  claimDomain(name: string, owner: string) {
+    const row = this.dir.claimDomain(name, owner);
+    ensureDkimKey(this.cfg.dkimDir, row.name, this.cfg.dkimSelector);
+    return row;
+  }
+
+  /* A domain someone may bring: a valid name that isn't (under) one of the server's own. */
+  isCustomDomainName(name: string) {
+    return /^(?!-)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$/.test(name) && name !== this.cfg.domain && name !== this.cfg.relayDomain && !name.endsWith(`.${this.cfg.domain}`);
   }
 
   /* Whether a custom domain's mail comes here; if so, it is switched on (and gets a DKIM key). */
@@ -304,7 +319,11 @@ export class HostedMail {
             address: m.address,
             name: m.name,
             quota: await quota(a).catch(() => null),
-            addresses: this.dir.aliasesOf(a.email).filter((x) => x.kind !== 'system').map((x) => ({ address: x.address, kind: x.kind, active: !!x.active })),
+            // An address at a domain that isn't verified yet can't be used (receive or send) until it is.
+            addresses: this.dir
+              .aliasesOf(a.email)
+              .filter((x) => x.kind !== 'system')
+              .map((x) => ({ address: x.address, kind: x.kind, active: !!x.active && this.dir.receives(x.address.slice(x.address.indexOf('@') + 1)) })),
             customDomain: custom ? { name: custom.name, active: !!custom.active, checked: custom.checked, records: this.records(custom.name) } : null,
           };
         }),

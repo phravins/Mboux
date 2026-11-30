@@ -40,7 +40,7 @@ Mboux writes the **directory** (`server/src/mailserver/directory.ts`), a small S
 
 | In the app | On the server |
 |---|---|
-| Sign in with `name@MAIL_DOMAIN` ("Other Mail") | Found automatically. Mboux connects straight to Dovecot and Postfix on the private network. Other apps use `MAIL_HOSTNAME`, IMAP 993 and SMTP 465 (both TLS). |
+| **Mboux Mail** on the sign-in page (or "Other Mail") | Sign in with `name@MAIL_DOMAIN`, or create an address there when `MAIL_SIGNUP=open`. Found automatically. Mboux connects straight to Dovecot and Postfix on the private network. Other apps use `MAIL_HOSTNAME`, IMAP 993 and SMTP 465 (both TLS). |
 | **Aliases** | Extra addresses at `MAIL_DOMAIN` that deliver to the mailbox and can be sent from. One switched off refuses mail. An alias someone else has is taken back out of the profile, with a notice. |
 | **Hide My Address** | Addresses at `MAIL_RELAY_DOMAIN` that deliver to the mailbox. Paused ones refuse mail. Like in the app, they need a plan other than Free. |
 | **Custom Email Domain** | Receives mail once its MX record points at `MAIL_HOSTNAME` (checked when the person presses *Check Records*). It gets its own DKIM key, and its addresses deliver to the mailbox. If DNS isn't right yet, the profile goes back to *Waiting for DNS records* with a notice saying what's wrong. |
@@ -63,7 +63,9 @@ docker compose up -d --build
 docker compose exec mboux npm run mail -- add you@example.com --name "Your Name"
 ```
 
-The last command prints a password. Open Mboux, choose **Other Mail**, and sign in with that address and password.
+The last command prints a password. Open Mboux, choose **Mboux Mail**, and sign in with that address and password.
+Your account page then shows the real storage used, your extra addresses, and a custom domain's DNS records, and you
+can change the password there.
 The first start downloads ClamAV's virus signatures (a few hundred MB). Until that's done, incoming mail is
 politely deferred, and other servers retry it later.
 
@@ -148,7 +150,7 @@ Set in `.env` (see `.env.example`). The ones that matter most:
 | `MAIL_HOSTNAME` | `mail.MAIL_DOMAIN` | The server's public name: MX, IMAP and SMTP host, certificate name |
 | `MAIL_RELAY_DOMAIN` | `privaterelay.MAIL_DOMAIN` | Hide My Address domain |
 | `MAIL_QUOTA_MB` | `5120` | Storage for new mailboxes (0 means no limit) |
-| `MAIL_SIGNUP` | `closed` | `open` lets anyone create an address with `POST /api/signup`; `closed` leaves it to the admin command |
+| `MAIL_SIGNUP` | `closed` | `open` lets anyone create an address on the sign-in page (*Create a Mboux address*); `closed` leaves it to the admin command |
 | `MAIL_POSTMASTER` | | Mailbox for `postmaster@`, `abuse@`, … |
 | `MAIL_DKIM_SELECTOR` | `sig1` | DKIM selector |
 | `MAIL_MX_HOSTS` | | More host names a custom domain's MX may point at |
@@ -189,11 +191,6 @@ Junk, a virus refused, no open relay, aliases, relays and a custom domain, every
 sender checks, Junk teaching Rspamd, storage, password changes, and that mail is deferred while ClamAV is down.
 
 ## Known limits
-
-- The app has the names `mboux.example` and `privaterelay.mboux.example` built in (`src/mail/Profile.tsx`), so
-  aliases and Hide My Address addresses made in it end in those. On a server with another `MAIL_DOMAIN` they are
-  refused with a notice until the app takes the names from `/api/health` (which already reports them). That is a
-  small change in the app, not on the server. Everything else works with any domain.
 
 - Plans aren't billed, so the plan in the profile is what the app says. It decides whether Hide My Address works,
   not the storage limit, which the admin sets.

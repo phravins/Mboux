@@ -5,6 +5,7 @@ import {
   discover,
   oauthUrl,
   serverHealth,
+  signUp,
   type ApiError,
   type Health,
   type Security,
@@ -12,7 +13,7 @@ import {
 } from '../api';
 import type { AccountSummary, Person, Provider } from '../mail/types';
 
-type Step = 'choose' | 'password' | 'manual' | 'checking';
+type Step = 'choose' | 'password' | 'manual' | 'checking' | 'create';
 
 interface ProviderInfo {
   id: Provider;
@@ -22,6 +23,8 @@ interface ProviderInfo {
   /* What the password field is called, and where to make one. */
   secret: string;
   help?: { text: string; url: string };
+  /* A mailbox on this Mboux server's own mail service. */
+  hosted?: boolean;
 }
 
 const PROVIDERS: ProviderInfo[] = [
@@ -51,6 +54,9 @@ const PROVIDERS: ProviderInfo[] = [
   },
   { id: 'other', label: 'Other Mail', mark: '@', tint: '#8e8e93', secret: 'Password' },
 ];
+
+/* Shown when this Mboux server hosts mail itself. */
+const MBOUX: ProviderInfo = { id: 'other', label: 'Mboux Mail', mark: <MbouxLogo size={34} still />, tint: 'transparent', secret: 'Password', hosted: true };
 
 const validEmail = (e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e.trim());
 
@@ -95,7 +101,10 @@ export default function SignIn({
   const [suggest, setSuggest] = useState<'google' | 'microsoft' | null>(null);
   const [busy, setBusy] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  const [again, setAgain] = useState('');
   const emailRef = useRef<HTMLInputElement>(null);
+  const mail = health?.mail;
+  const providers = mail ? [MBOUX, ...PROVIDERS] : PROVIDERS;
 
   useEffect(() => {
     void serverHealth().then(setHealth);
@@ -119,6 +128,11 @@ export default function SignIn({
   const choose = (p: ProviderInfo) => {
     setError('');
     setSuggest(null);
+    if (p.hosted) {
+      setProvider(p);
+      setStep('password');
+      return;
+    }
     if (p.id === 'google' || p.id === 'microsoft') {
       if (!oauthReady(p.id)) {
         setError(`${p.label} sign-in isn't set up on this Mboux server yet. Ask whoever runs it to add the ${p.label} app keys, or use an app password with Other Mail.`);
@@ -169,7 +183,7 @@ export default function SignIn({
     if (manual && (!imap.host.trim() || !smtp.host.trim())) return setError('Enter both the incoming and outgoing server names.');
 
     // An address at Gmail or Outlook works better with their own sign-in.
-    if (provider.id === 'other' && !manual) {
+    if (provider.id === 'other' && !provider.hosted && !manual) {
       try {
         const d = await discover(addr);
         if ((d.provider === 'google' || d.provider === 'microsoft') && d.oauth) setSuggest(d.provider);
@@ -213,6 +227,25 @@ export default function SignIn({
     }
   };
 
+  /* A new address on this server's own mail service. */
+  const create = async () => {
+    const local = email.trim().toLowerCase().replace(new RegExp(`@${(mail?.domain ?? '').replace(/\./g, '\\.')}$`), '');
+    setError('');
+    if (!/^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/.test(local) || local.includes('..')) return setError('Choose an address made of letters, numbers, dots, hyphens or underscores.');
+    if (password.length < 8) return setError('Choose a password of at least 8 characters.');
+    if (password !== again) return setError('The two passwords are different.');
+    setBusy(true);
+    try {
+      const r = await signUp({ email: local, password, name: name.trim() || undefined }, mode === 'add' ? token : undefined);
+      if (r.token && r.me) onSignedIn?.({ token: r.token, me: r.me });
+      else onAdded?.(r.account);
+    } catch (e) {
+      setError((e as ApiError).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const title =
     step === 'choose'
       ? mode === 'add'
@@ -222,7 +255,9 @@ export default function SignIn({
         ? 'Server Settings'
         : step === 'checking'
           ? 'Connecting…'
-          : provider.label;
+          : step === 'create'
+            ? 'Create a Mboux Address'
+            : provider.label;
 
   return (
     <div className={`signin-backdrop ${leaving ? 'leaving' : ''} ${closing ? 'success' : ''}`}>
@@ -232,19 +267,19 @@ export default function SignIn({
             <IClose size={14} />
           </button>
         )}
-        {(step === 'password' || step === 'manual') && (
+        {(step === 'password' || step === 'manual' || step === 'create') && (
           <button
             className="signin-back"
             onClick={() => {
               setError('');
-              setStep(step === 'manual' ? manualFrom : 'choose');
+              setStep(step === 'manual' ? manualFrom : step === 'create' ? 'password' : 'choose');
             }}
           >
             ‹ Back
           </button>
         )}
         <div className="signin-icon">
-          {step === 'choose' || step === 'checking' ? (
+          {step === 'choose' || step === 'checking' || step === 'create' || provider.hosted ? (
             <MbouxLogo size={64} />
           ) : (
             <span className="prov-mark big" style={{ background: provider.tint }}>
@@ -260,10 +295,10 @@ export default function SignIn({
               {mode === 'add' ? 'Choose where the mailbox is.' : 'Sign in with the mailbox you already use. Your mail stays with your provider.'}
             </p>
             <div className="prov-grid">
-              {PROVIDERS.map((p) => {
+              {providers.map((p) => {
                 const off = health !== undefined && !oauthReady(p.id);
                 return (
-                  <button key={p.id} className={`prov-btn ${off ? 'off' : ''}`} onClick={() => choose(p)}>
+                  <button key={p.hosted ? 'mboux' : p.id} className={`prov-btn ${off ? 'off' : ''}`} onClick={() => choose(p)}>
                     <span className="prov-mark" style={{ background: p.tint }}>
                       {p.mark}
                     </span>
@@ -289,14 +324,18 @@ export default function SignIn({
             noValidate
           >
             <p className="signin-sub">
-              {provider.id === 'other' ? 'Enter your email address and password. Mboux finds the mail servers for you.' : `Connect your ${provider.label} account.`}
+              {provider.hosted
+                ? `Sign in with your Mboux address, name@${mail?.domain ?? ''}.`
+                : provider.id === 'other'
+                  ? 'Enter your email address and password. Mboux finds the mail servers for you.'
+                  : `Connect your ${provider.label} account.`}
             </p>
             <div className="field-stack">
               <input
                 ref={emailRef}
                 className="field"
                 type="email"
-                placeholder="Email address"
+                placeholder={provider.hosted ? `name@${mail?.domain ?? ''}` : 'Email address'}
                 value={email}
                 autoComplete="username"
                 onChange={(e) => setEmail(e.target.value)}
@@ -328,11 +367,61 @@ export default function SignIn({
             <button className="signin-primary" disabled={busy}>
               {busy ? <span className="spinner light" /> : 'Connect'}
             </button>
-            {provider.id === 'other' && (
+            {provider.id === 'other' && !provider.hosted && (
               <button type="button" className="signin-quiet" onClick={() => void openManual()} disabled={busy}>
                 Edit server settings manually
               </button>
             )}
+            {provider.hosted && mail?.signup === 'open' && (
+              <button
+                type="button"
+                className="signin-quiet"
+                onClick={() => {
+                  setError('');
+                  setEmail(email.includes('@') ? '' : email);
+                  setStep('create');
+                }}
+                disabled={busy}
+              >
+                Create a Mboux address
+              </button>
+            )}
+          </form>
+        )}
+
+        {step === 'create' && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void create();
+            }}
+            noValidate
+          >
+            <p className="signin-sub">Choose your address and a password. You can use them in any mail app too.</p>
+            <div className="field-stack">
+              <input className="field" placeholder="Your name" value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" aria-label="Your name" />
+              <input
+                className="field"
+                placeholder="Address"
+                value={email}
+                onChange={(e) => setEmail(e.target.value.replace(/\s/g, '').toLowerCase())}
+                autoComplete="username"
+                autoCapitalize="off"
+                spellCheck={false}
+                aria-label="Address"
+              />
+              <input className="field" type="password" placeholder="Password" value={password} autoComplete="new-password" onChange={(e) => setPassword(e.target.value)} aria-label="Password" />
+              <input className="field" type="password" placeholder="Password again" value={again} autoComplete="new-password" onChange={(e) => setAgain(e.target.value)} aria-label="Password again" />
+            </div>
+            <p className="signin-help">
+              Your address will be <strong>{(email.split('@')[0] || 'name')}@{mail?.domain}</strong>.
+            </p>
+            <div className={`signin-error ${error ? 'show' : ''}`} role="alert">
+              {error}
+            </div>
+            <button className="signin-primary" disabled={busy}>
+              {busy ? <span className="spinner light" /> : 'Create Address'}
+            </button>
           </form>
         )}
 
@@ -376,6 +465,22 @@ export default function SignIn({
 
         {step === 'choose' && mode === 'signin' && (
           <div className="signin-links">
+            {mail?.signup === 'open' && (
+              <>
+                <a
+                  href="#create"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setProvider(MBOUX);
+                    setError('');
+                    setStep('create');
+                  }}
+                >
+                  Create a Mboux address
+                </a>
+                <br />
+              </>
+            )}
             <a
               href="#demo"
               onClick={(e) => {
