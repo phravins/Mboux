@@ -12,4 +12,6 @@ install -d -o vmail -g vmail -m 0750 /var/vmail
 # The server's own scripts are compiled here, as root: at delivery Dovecot runs as vmail and can't write next to them.
 for s in /etc/dovecot/sieve/*.sieve; do sievec "$s"; done
 /usr/local/bin/wait-for-directory.sh
+# Picks up the certificate Caddy obtains, and each renewal, without a restart.
+/usr/local/bin/mboux-tls-watch.sh doveadm reload &
 exec dovecot -F

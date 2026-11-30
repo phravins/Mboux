@@ -9,6 +9,8 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import net from 'node:net';
+import tls from 'node:tls';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ImapFlow } from 'imapflow';
@@ -48,7 +50,7 @@ async function until(fn, ms = 20_000, step = 500) {
 }
 
 const compose = (args, input) =>
-  execFileSync('docker', ['compose', '-p', 'mboux-test', '--env-file', ENV_FILE, ...args], { cwd: root, encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] });
+  execFileSync('docker', ['compose', '-p', 'mboux-test', '-f', 'compose.yaml', '-f', path.join(here, 'mailserver.compose.yaml'), '--env-file', ENV_FILE, ...args], { cwd: root, encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] });
 const cli = (args, input) => compose(['exec', '-T', 'mboux', 'node', '--disable-warning=ExperimentalWarning', 'server/dist/server/src/mailserver/cli.js', ...args], input);
 /* How many messages Rspamd has been taught (the per-class figures in /stat only refresh every minute or two). */
 const learned = () => Number(JSON.parse(compose(['exec', '-T', 'dovecot', 'curl', '-s', 'http://rspamd:11334/stat'])).learned ?? 0);
@@ -64,7 +66,7 @@ const portOpen = (port) =>
 if (!process.env.MAILSERVER_REUSE) {
   console.log('Building and starting the mail stack (compose project mboux-test)…');
   compose(['down', '-v', '--remove-orphans']);
-  compose(process.env.MAILSERVER_SKIP_APP_BUILD ? ['build', 'postfix', 'dovecot', 'rspamd', 'clamav'] : ['build']);
+  compose(process.env.MAILSERVER_SKIP_APP_BUILD ? ['build', 'postfix', 'dovecot', 'rspamd', 'clamav', 'caddy', 'unbound', 'pebble'] : ['build']);
   compose(['up', '-d', '--no-build']);
 }
 
@@ -134,6 +136,45 @@ try {
   check('Postfix and Dovecot are listening', !!(await until(async () => (await portOpen(env.SMTP_PORT)) && (await portOpen(env.IMAPS_PORT)), 120_000, 1000)));
   check('Rspamd is ready', !!(await until(async () => /pong/.test(compose(['exec', '-T', 'dovecot', 'curl', '-s', 'http://rspamd:11334/ping'])), 120_000, 1000)));
 
+  /* ---------- the server's own DNS resolver ---------- */
+  const lookup = compose(['exec', '-T', 'mboux', 'node', '-e',
+    `const r = new (require('node:dns').promises.Resolver)(); r.setServers(['${env.UNBOUND_IP}']); r.resolve4('localhost').then((a) => console.log(a.join(',')), (e) => console.log('ERR ' + e.code));`]).trim();
+  check('unbound answers the other containers', lookup === '127.0.0.1', lookup);
+
+  /* ---------- TLS: Caddy gets the certificate, Postfix and Dovecot pick it up ---------- */
+  const issuerOf = (port) =>
+    new Promise((res) => {
+      const s = tls.connect({ host: HOST, port: Number(port), servername: env.MAIL_HOSTNAME, rejectUnauthorized: false }, () => {
+        const c = s.getPeerCertificate();
+        s.end();
+        res({ issuer: c?.issuer?.CN ?? '', subject: c?.subject?.CN ?? '', san: c?.subjectaltname ?? '' });
+      });
+      s.on('error', () => res(null));
+      s.setTimeout(5000, () => (s.destroy(), res(null)));
+    });
+  const fromAcme = (c) => !!c && /pebble/i.test(c.issuer) && c.san.includes(`DNS:${env.MAIL_HOSTNAME}`);
+  check('Dovecot (993) switches to the certificate Caddy obtained', !!(await until(async () => fromAcme(await issuerOf(env.IMAPS_PORT)), 180_000, 2000)), JSON.stringify(await issuerOf(env.IMAPS_PORT)));
+  check('… and Postfix (465) too', !!(await until(async () => fromAcme(await issuerOf(env.SUBMISSIONS_PORT)), 60_000, 2000)), JSON.stringify(await issuerOf(env.SUBMISSIONS_PORT)));
+  const httpsGet = (p, headers = {}) =>
+    new Promise((res) => {
+      const req = https.get({ host: HOST, port: Number(env.HTTPS_PORT), path: p, servername: env.MAIL_HOSTNAME, headers: { host: env.MAIL_HOSTNAME, ...headers }, rejectUnauthorized: false }, (r) => {
+        const cert = r.socket.getPeerCertificate();
+        let body = '';
+        r.on('data', (d) => {
+          body += d;
+          if (headers.accept === 'text/event-stream' && body.includes('retry:')) (req.destroy(), res({ status: r.statusCode, body, cert }));
+        });
+        r.on('end', () => res({ status: r.statusCode, body, cert }));
+      });
+      req.on('error', () => res(null));
+      req.setTimeout(8000, () => (req.destroy(), res(null)));
+    });
+  const web = await until(async () => {
+    const r = await httpsGet('/api/health');
+    return r && r.status === 200 && /pebble/i.test(r.cert?.issuer?.CN ?? '') ? r : null;
+  }, 60_000, 2000);
+  check('the web app is served over HTTPS by Caddy', !!web && JSON.parse(web.body).mail?.domain === D);
+
   /* ---------- mailboxes ---------- */
   cli(['add', 'admin', '--quota', '0', '--password-stdin'], PW.admin);
   cli(['add', 'alice', '--name', 'Alice Example', '--password-stdin'], PW.alice);
@@ -153,6 +194,8 @@ try {
   check('signing in with a hosted address works like any other mailbox', c.status === 200 && !!T && c.data.me.name === 'Alice Example', JSON.stringify(c.data));
   const online = await until(async () => (await api('GET', '/api/accounts', T)).data.accounts?.[0]?.status === 'online', 30_000);
   check('the account syncs', !!online);
+  const sse = await httpsGet(`/api/events?token=${encodeURIComponent(T)}&clientId=mailserver-test-sse`, { accept: 'text/event-stream' });
+  check('live updates (server-sent events) stream through Caddy', !!sse && sse.status === 200 && sse.body.includes('retry:'), JSON.stringify(sse && { status: sse.status, body: sse.body.slice(0, 80) }));
   const acc = (await api('GET', '/api/accounts', T)).data.accounts[0];
   check('account settings show what to use in other mail apps', acc.imap.host === env.MAIL_HOSTNAME && acc.smtp.port === 465);
 

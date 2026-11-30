@@ -11,6 +11,8 @@ that the app offers become real. It is built from the standard open-source mail 
 | **Rspamd** | Postfix's milter. Scores spam, signs outgoing mail with DKIM and ARC, learns from what people move in and out of Junk. |
 | **ClamAV** | Scans every message for viruses, asked by Rspamd. |
 | **Redis** | Rspamd's statistics. |
+| **Caddy** | HTTPS for the web app, and the TLS certificate for Postfix and Dovecot, from Let's Encrypt, renewed by itself. |
+| **Unbound** | The server's own DNS resolver, for Rspamd's blocklist, SPF, DKIM and DMARC checks and for Postfix. |
 
 ```text
             port 25                 465 / 587                    993
@@ -53,17 +55,18 @@ Mboux writes the **directory** (`server/src/mailserver/directory.ts`), a small S
 ## Running it
 
 You need a server (or VPS) with a public IPv4 address where **outgoing port 25 is open** (many cloud providers
-block it by default; ask them to open it), Docker with Compose, about **3 GB of RAM** (ClamAV alone uses around
-1.5 GB), and a domain whose DNS you control.
+block it by default; ask them to open it), ports 80 and 443 free for Caddy, Docker with Compose, about **3 GB of
+RAM** (ClamAV alone uses around 1.5 GB), and a domain whose DNS you control. Point `MAIL_HOSTNAME` (and the host in
+`PUBLIC_URL`, if it's a different one) at the server before the first start, so Caddy can get the certificates.
 
 ```sh
 git clone https://github.com/phravins/Mboux.git && cd Mboux
-cp .env.example .env              # set MAIL_DOMAIN, MAIL_HOSTNAME, PUBLIC_URL and MBOUX_SECRET
+cp .env.example .env              # set MAIL_DOMAIN, MAIL_HOSTNAME, PUBLIC_URL (https://…) and MBOUX_SECRET
 docker compose up -d --build
 docker compose exec mboux npm run mail -- add you@example.com --name "Your Name"
 ```
 
-The last command prints a password. Open Mboux, choose **Mboux Mail**, and sign in with that address and password.
+The last command prints a password. Open `PUBLIC_URL`, choose **Mboux Mail**, and sign in with that address and password.
 Your account page then shows the real storage used, your extra addresses, and a custom domain's DNS records, and you
 can change the password there.
 The first start downloads ClamAV's virus signatures (a few hundred MB). Until that's done, incoming mail is
@@ -96,20 +99,22 @@ that domain (`GET /api/mailserver` lists them, with the domain's own DKIM key). 
 `mx01.mail.MAIL_DOMAIN` and `mx02.mail.MAIL_DOMAIN`. Create those as names for your server too, or tell people to use
 `MAIL_HOSTNAME`: both count.
 
-### TLS certificate
+### TLS certificates
 
-Postfix and Dovecot share the certificate in the `tls` volume: `fullchain.pem` and `privkey.pem`. Until you put a real
-one there, a self-signed certificate is made so everything can start. Other servers still deliver to it, but mail
-apps will warn. With Let's Encrypt, for example:
+Nothing to do by hand. The `caddy` service gets certificates from Let's Encrypt and renews them by itself:
 
-```sh
-certbot certonly --standalone -d mail.example.com
-docker run --rm -v mboux_tls:/tls -v /etc/letsencrypt:/le:ro alpine sh -c \
-  'cp -L /le/live/mail.example.com/fullchain.pem /le/live/mail.example.com/privkey.pem /tls/'
-docker compose restart postfix dovecot
-```
+- one for the host in `PUBLIC_URL`, which it serves the web app on over HTTPS (port 80 sends people there);
+- one for `MAIL_HOSTNAME`, which Postfix (465, 587, 25) and Dovecot (993) use. They check for a new one every
+  `TLS_CHECK_SECONDS` (10 minutes) and reload without dropping anyone.
 
-Repeat the copy after each renewal (a certbot `--deploy-hook` can do it).
+Until the first certificate arrives (usually within a minute of starting, once DNS points at the server), Postfix and
+Dovecot use a self-signed one, so mail apps warn briefly. If Caddy can't get one, `docker compose logs caddy` says
+why: most often the host name doesn't point at this server yet, or ports 80 and 443 aren't reachable.
+
+**Your own certificate instead:** put `fullchain.pem` and `privkey.pem` in the `tls` volume and restart Postfix and
+Dovecot. A certificate you put there is never replaced. To go back to Caddy's, delete both files and restart them.
+If ports 80 and 443 are taken by a web server of your own, set `HTTP_PORT`/`HTTPS_PORT` to others (Let's Encrypt
+then can't reach Caddy, so use your own certificate), or remove the `caddy` service.
 
 ### Ports
 
@@ -118,10 +123,12 @@ Repeat the copy after each renewal (a certbot `--deploy-hook` can do it).
 | 25 | everyone | mail from other servers |
 | 465, 587 | everyone | sending from mail apps (TLS, sign-in required) |
 | 993 | everyone | IMAP (TLS) |
-| 8787 | your HTTPS reverse proxy | the Mboux web app |
+| 80, 443 | everyone | the web app over HTTPS (Caddy); 80 also answers Let's Encrypt's checks |
+| 8787 | this machine only | the web app in plain HTTP, for an SSH tunnel or a proxy of your own (`MBOUX_HTTP_BIND`) |
 
-Everything else (IMAP 143, ManageSieve 4190, Postfix's 10587 and 10025, Dovecot's SASL and LMTP, Rspamd, ClamAV and
-Redis) stays on the private Docker network and is never published. Plain-text sign-in is allowed only on those
+Everything else (IMAP 143, ManageSieve 4190, Postfix's 10587 and 10025, Dovecot's SASL and LMTP, Rspamd, ClamAV,
+Redis and Unbound) stays on the private Docker network and is never published. Unbound answers only that network, so
+it is not an open resolver. Plain-text sign-in is allowed only on those
 private ports, and Postfix's 10587 and 10025 only accept the Mboux and Dovecot containers by address.
 
 > [!IMPORTANT]
@@ -156,7 +163,11 @@ Set in `.env` (see `.env.example`). The ones that matter most:
 | `MAIL_MX_HOSTS` | | More host names a custom domain's MX may point at |
 | `MAIL_DNS_CHECKS` | `yes` | `no` turns off checks that need DNS (custom domains are then switched on without looking). Only for test machines without DNS |
 | `RSPAMD_PASSWORD` | random | Password for Rspamd's web interface (the stock `q1` is always replaced) |
-| `RSPAMD_DNS` | | The resolver Rspamd uses. Run your own (for example unbound): most blocklists refuse queries from public resolvers |
+| `ACME_EMAIL` | | Your address for Let's Encrypt (optional) |
+| `TLS_CHECK_SECONDS` | `600` | How often Postfix and Dovecot look for a renewed certificate |
+| `HTTP_PORT` / `HTTPS_PORT` | `80` / `443` | Where Caddy listens |
+| `MBOUX_HTTP_BIND` | `127.0.0.1` | The address the app's plain-HTTP port 8787 is published on. Leave it, unless a proxy elsewhere needs it |
+| `RSPAMD_DNS` | the stack's Unbound | The resolver Rspamd uses. Most blocklists refuse queries that come through public resolvers, so the stack runs its own. `system` uses the container's resolver |
 | `POSTFIX_RELAYHOST` | | Send outgoing mail through a smarthost, if your provider blocks port 25 |
 | `CLAMAV_TEST_SIGNATURES` | | `1` uses only the EICAR test signature, for test machines that can't download signatures. **Never in production.** |
 
@@ -175,20 +186,26 @@ Everything the app already uses works the same for hosted mailboxes. These were 
 ## Backups
 
 Mail is in the `vmail` volume, and the directory and DKIM keys are in `directory` and `dkim`. Mboux's own data,
-including `secret.key` if `MBOUX_SECRET` isn't set, is in `mboux-data`. Back up all four. `tls` and the others can be
-recreated.
+including `secret.key` if `MBOUX_SECRET` isn't set, is in `mboux-data`. Back up all four. The certificates (`tls`,
+`caddy-data`) and the others can be recreated.
 
 ## Testing
 
 ```sh
 npm run test:unit         # includes the password hashing, Sieve, directory and hosting logic
 npm run test:mailserver   # builds and starts the whole stack in Docker (project "mboux-test", ports 2525, 2465,
-                          # 2587, 2993, 8797), and checks real SMTP and IMAP end to end. It needs no internet.
+                          # 2587, 2993, 2080, 2443, 8797), and checks real SMTP and IMAP end to end. No internet needed.
 ```
 
 The end-to-end test signs in and sends through Mboux. It checks DKIM and ARC signatures, spam refused and filed in
-Junk, a virus refused, no open relay, aliases, relays and a custom domain, every kind of filter, the auto-reply,
-sender checks, Junk teaching Rspamd, storage, password changes, and that mail is deferred while ClamAV is down.
+Junk, a virus refused, no open relay, aliases, relays and a custom domain (and that an unverified one can't be used),
+every kind of filter, the auto-reply, sender checks, Junk teaching Rspamd, storage, password changes, and that mail is
+deferred while ClamAV is down. For TLS it runs Pebble, Let's Encrypt's test ACME server, in place of Let's Encrypt:
+Caddy gets a certificate from it, Postfix and Dovecot switch to it, and the app is served over HTTPS. It also checks
+that Unbound answers.
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the build, the unit tests and both end-to-end tests on every pull
+request.
 
 ## Known limits
 

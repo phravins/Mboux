@@ -11,6 +11,7 @@
 
 <p align="center">
   <img alt="Status: in development" src="https://img.shields.io/badge/status-in%20development-orange">
+  <a href="https://github.com/phravins/Mboux/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/phravins/Mboux/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Node.js 22.13+" src="https://img.shields.io/badge/node-%E2%89%A5%2022.13-339933?logo=node.js&logoColor=white">
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white">
   <img alt="React 18" src="https://img.shields.io/badge/React-18-61dafb?logo=react&logoColor=black">
@@ -181,7 +182,8 @@ Some Microsoft 365 tenants have SMTP AUTH turned off. An admin can turn it back 
 ## 📮 Your own mail server
 
 Mboux can also host mail itself. [`compose.yaml`](compose.yaml) runs the app together with **Postfix** (SMTP),
-**Dovecot** (IMAP, storage, Sieve filters), **Rspamd** (spam filtering, DKIM signing) and **ClamAV** (viruses):
+**Dovecot** (IMAP, storage, Sieve filters), **Rspamd** (spam filtering, DKIM signing) and **ClamAV** (viruses), with
+**Caddy** for HTTPS and Let's Encrypt certificates and **Unbound** as the server's own DNS resolver:
 
 ```sh
 cp .env.example .env               # MAIL_DOMAIN, MAIL_HOSTNAME, PUBLIC_URL, MBOUX_SECRET
@@ -217,6 +219,7 @@ PORT=8787 PUBLIC_URL=https://mail.example.com MBOUX_SECRET=change-me npm start
 | `SYNC_PREFETCH` | `100` | Newest INBOX messages downloaded in full on the first sync, so previews show real text |
 | `SYNC_POLL_SECONDS` | `240` | How often folders other than INBOX are checked |
 | `IMAP_DEBUG` | | Set to `1` to log IMAP traffic to the console. Login secrets are masked, but message contents are logged, so use it only while debugging |
+| `TRUSTED_PROXIES` | | Addresses of proxies in front of Mboux (comma-separated). From those, the client's address is taken from `X-Forwarded-For`, so rate limits see each person. `compose.yaml` sets it to Caddy's |
 | `MAIL_DOMAIN` | | Turns on hosting mail at this domain, with the mail server in `compose.yaml`. Its other settings are in [mailserver/README.md](mailserver/README.md#settings) |
 
 ## 🏗️ How it works
@@ -256,6 +259,8 @@ npm run test:unit      # discovery parsing, presets, folder mapping, flag colour
 npm run test:server    # end-to-end against GreenMail (starts it with Docker on ports 3143/3025)
 npm run test:mailserver  # end-to-end against the whole Postfix/Dovecot/Rspamd/ClamAV stack in Docker
 ```
+
+GitHub Actions runs all of them on every pull request.
 
 The end-to-end test:
 
