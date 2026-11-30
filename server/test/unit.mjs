@@ -251,18 +251,27 @@ test('directory: aliases, relays and custom domains belong to one mailbox each',
 
     const d = dir.claimDomain('Family.example', 'alice@mboux.example');
     assert.equal(d.active, 0, 'a new domain receives nothing until its DNS is checked');
+    assert.match(d.token, /^[0-9a-f]{24}$/);
     assert.ok(!dir.receives('family.example'));
-    assert.throws(() => dir.claimDomain('family.example', 'bob@mboux.example'), /another account/);
+    const other = dir.claimDomain('family.example', 'bob@mboux.example');
+    assert.notEqual(other.token, d.token, 'a claim by someone else doesn’t block: each has its own token');
     assert.throws(() => dir.claimDomain('mboux.example', 'bob@mboux.example'), /another account/);
     dir.syncAliases('alice@mboux.example', 'domain', [{ address: 'me@family.example', active: true }]);
     assert.equal(dir.ownerOf('me@family.example'), null, 'an unverified domain: its addresses can neither receive nor be sent from');
     assert.ok(!dir.addressesOf('alice@mboux.example').includes('me@family.example'));
-    dir.setDomainActive('family.example', true);
+    dir.activateDomain('family.example', 'alice@mboux.example');
     assert.ok(dir.receives('family.example'));
+    assert.equal(dir.domain('family.example').token, d.token);
     assert.equal(dir.ownerOf('me@family.example'), 'alice@mboux.example');
+    assert.equal(dir.claim('family.example', 'bob@mboux.example'), null, 'the other claims go once it is proved');
+    assert.throws(() => dir.claimDomain('family.example', 'bob@mboux.example'), /another account/);
+    assert.throws(() => dir.activateDomain('family.example', 'bob@mboux.example'), /another account/);
     dir.releaseDomains('alice@mboux.example');
     assert.equal(dir.domain('family.example'), null);
     assert.equal(dir.ownerOf('me@family.example'), null, 'its addresses go with it');
+    dir.claimDomain('squat.example', 'bob@mboux.example');
+    dir.removeDomain('squat.example');
+    assert.equal(dir.claims().length, 0, 'the admin can free a claimed domain');
 
     dir.setRoleAddresses('mboux.example', 'bob@mboux.example');
     assert.equal(dir.ownerOf('postmaster@mboux.example'), 'bob@mboux.example');
@@ -283,7 +292,7 @@ test('hosted: discovery, sign-up addresses and DNS checks', async () => {
   const { HostedMail, addressFor } = await load('mailserver/hosted.js');
   resetHostingConfig();
   const cfg = hosting();
-  const h = new HostedMail(cfg, { allAccounts: () => [] }, {}, true);
+  const h = new HostedMail(cfg, { allAccounts: () => [] }, {}, { dnsChecks: true });
   try {
     assert.equal(cfg.relayDomain, 'privaterelay.mboux.example');
     assert.equal(cfg.hostname, 'mail.mboux.example');
@@ -302,7 +311,7 @@ test('hosted: discovery, sign-up addresses and DNS checks', async () => {
     assert.equal(c.savesSentCopy, false);
     // A domain whose DNS can't point here (".invalid" never resolves) stays off.
     h.dir.claimDomain('nothing-here.invalid', 'alice@mboux.example');
-    const r = await h.checkDomain('nothing-here.invalid');
+    const r = await h.checkDomain('nothing-here.invalid', 'alice@mboux.example');
     assert.equal(r.ok, false);
     assert.match(r.why, /MX/);
     assert.ok(!h.dir.receives('nothing-here.invalid'));
@@ -328,4 +337,171 @@ test('client address: X-Forwarded-For counts only from a trusted proxy, and only
   assert.equal(clientIp(req('::ffff:172.31.25.70', '198.51.100.7')), '198.51.100.7');
   assert.equal(clientIp(req('172.31.25.70', '1.2.3.4, 198.51.100.7')), '198.51.100.7', 'what the client sent before the proxy’s entry is ignored');
   assert.equal(clientIp(req('172.31.25.70')), '172.31.25.70');
+});
+
+
+/* ---------- step 3: two-factor sign-in, app passwords, proving custom domains ---------- */
+const totp = await load('security/totp.js');
+
+test('TOTP matches RFC 6238’s test vectors (SHA-1)', () => {
+  const secret = totp.base32(Buffer.from('12345678901234567890'));
+  assert.equal(secret, 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+  const vectors = [[59, '94287082'], [1111111109, '07081804'], [1111111111, '14050471'], [1234567890, '89005924'], [2000000000, '69279037'], [20000000000, '65353130']];
+  for (const [t, want] of vectors) assert.equal(totp.totpAt(secret, Math.floor(t / 30), 8), want, `T=${t}`);
+  assert.deepEqual(totp.fromBase32(secret), Buffer.from('12345678901234567890'));
+  assert.deepEqual(totp.fromBase32('gezd gnbv-gy3t'), totp.fromBase32('GEZDGNBVGY3T'), 'spaces, dashes and case are ignored');
+});
+
+test('TOTP: a code is accepted one step either side, and never twice', () => {
+  const secret = totp.newTotpSecret();
+  assert.match(secret, /^[A-Z2-7]{32}$/);
+  const now = 1_800_000_000_000;
+  const step = totp.stepAt(now);
+  assert.equal(totp.matchTotp(secret, totp.totpAt(secret, step), 0, now), step);
+  assert.equal(totp.matchTotp(secret, totp.totpAt(secret, step - 1), 0, now), step - 1, 'a slow clock');
+  assert.equal(totp.matchTotp(secret, totp.totpAt(secret, step + 2), 0, now), null, 'too far ahead');
+  assert.equal(totp.matchTotp(secret, totp.totpAt(secret, step), step, now), null, 'already used');
+  assert.equal(totp.matchTotp(secret, 'abcdef', 0, now), null);
+  assert.match(totp.otpauthUri('Mboux Mail', 'a@b.example', secret), /^otpauth:\/\/totp\/Mboux%20Mail:a%40b\.example\?secret=[A-Z2-7]+&issuer=Mboux%20Mail/);
+  const codes = totp.newRecoveryCodes();
+  assert.equal(codes.length, 10);
+  assert.equal(new Set(codes).size, 10);
+  for (const c of codes) assert.match(c, /^[a-z2-9]{4}-[a-z2-9]{4}$/);
+});
+
+test('two-factor sign-in: set up, codes, recovery codes, replay and lock-out', async () => {
+  const { DB } = await load('db.js');
+  const { TwoFactor } = await load('security/twofactor.js');
+  const t = scratchDir();
+  const db = new DB(path.dirname(t.file));
+  try {
+    db.run("INSERT INTO users (id, name, created) VALUES ('u1', 'Alice', 0)");
+    const tf = new TwoFactor(db);
+    assert.equal(tf.enabled('u1'), false);
+    assert.ok(tf.check('u1', ''), 'no second factor until it is on');
+    const { secret, uri } = tf.begin('u1', 'alice@mboux.example');
+    assert.ok(uri.includes(secret));
+    assert.equal(tf.enabled('u1'), false, 'not on until a code proves the app has it');
+    assert.equal(tf.confirm('u1', '000000') ?? null, null);
+    const now = totp.stepAt();
+    const codes = tf.confirm('u1', totp.totpAt(secret, now));
+    assert.equal(codes.length, 10);
+    assert.ok(tf.enabled('u1'));
+    assert.ok(!db.get("SELECT totp FROM user_security WHERE user_id = 'u1'").totp.includes(secret), 'the secret is stored encrypted');
+    assert.ok(!tf.check('u1', totp.totpAt(secret, now)), 'the code used to turn it on can’t sign in');
+    assert.ok(tf.check('u1', totp.totpAt(secret, now + 1)));
+    assert.ok(!tf.check('u1', totp.totpAt(secret, now + 1)), 'nor can any code twice');
+    assert.ok(tf.check('u1', codes[0].toUpperCase()), 'a recovery code, whatever its case');
+    assert.ok(!tf.check('u1', codes[0]), 'once only');
+    assert.equal(tf.status('u1').recoveryCodesLeft, 9);
+    for (let i = 0; i < 10; i++) tf.check('u1', '123456');
+    assert.ok(!tf.check('u1', codes[1]), 'after ten wrong codes, even a right one waits');
+    tf.disable('u1');
+    assert.equal(tf.enabled('u1'), false);
+  } finally {
+    db.close();
+    t.done();
+  }
+});
+
+test('app passwords: shown once, checked with or without dashes, revocable; two-factor flag', () => {
+  const t = scratchDir();
+  const dir = new Directory(t.file);
+  try {
+    dir.ensureDomain('mboux.example', 'primary');
+    dir.createMailbox({ address: 'alice@mboux.example', password: 'alice-password', quota: 0 });
+    const a = dir.createAppPassword('alice@mboux.example', 'iPhone');
+    assert.match(a.password, /^[a-z]{4}-[a-z]{4}-[a-z]{4}-[a-z]{4}$/);
+    assert.ok(dir.checkAppPassword('alice@mboux.example', a.password));
+    assert.ok(dir.checkAppPassword('alice@mboux.example', a.password.replace(/-/g, '')));
+    assert.ok(!dir.checkAppPassword('alice@mboux.example', 'alice-password'));
+    const raw = JSON.stringify(dir.sql.prepare('SELECT * FROM app_passwords').all());
+    assert.ok(!raw.includes(a.password) && !raw.includes(a.password.replace(/-/g, '')), 'only hashes are stored');
+    const own = dir.createAppPassword('alice@mboux.example', 'Mboux', 'mboux');
+    assert.deepEqual(dir.appPasswords('alice@mboux.example', 'app').map((x) => x.name), ['iPhone']);
+    assert.equal(dir.revokeAppPasswords('alice@mboux.example', 'app'), 1);
+    assert.ok(!dir.checkAppPassword('alice@mboux.example', a.password), 'revoked');
+    assert.ok(dir.checkAppPassword('alice@mboux.example', own.password), 'Mboux’s own is a different kind');
+    assert.equal(dir.mailbox('alice@mboux.example').mfa, 0);
+    dir.setMfa('alice@mboux.example', true);
+    assert.equal(dir.mailbox('alice@mboux.example').mfa, 1);
+  } finally {
+    dir.close();
+    t.done();
+  }
+});
+
+test('directory: an older directory is brought up to date (two-factor column, claims)', async () => {
+  const t = scratchDir();
+  const { DatabaseSync } = await import('node:sqlite');
+  const old = new DatabaseSync(t.file);
+  old.exec(`CREATE TABLE domains (name TEXT PRIMARY KEY COLLATE NOCASE, kind TEXT NOT NULL, owner TEXT COLLATE NOCASE, active INTEGER NOT NULL DEFAULT 1, token TEXT, checked INTEGER, created INTEGER NOT NULL);
+    CREATE TABLE mailboxes (address TEXT PRIMARY KEY COLLATE NOCASE, local TEXT NOT NULL, domain TEXT NOT NULL, password TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', quota INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL);
+    INSERT INTO domains VALUES ('pending.example', 'custom', 'alice@mboux.example', 0, 'abc', NULL, 1);
+    INSERT INTO domains VALUES ('mboux.example', 'primary', NULL, 1, NULL, NULL, 1);
+    INSERT INTO mailboxes VALUES ('alice@mboux.example', 'alice', 'mboux.example', 'x', '', 0, 1, 1);`);
+  old.close();
+  const dir = new Directory(t.file);
+  try {
+    assert.equal(dir.mailbox('alice@mboux.example').mfa, 0);
+    assert.equal(dir.domain('pending.example'), null);
+    assert.equal(dir.claim('pending.example', 'alice@mboux.example').token, 'abc', 'an unproved domain became a claim, with its token');
+  } finally {
+    dir.close();
+    t.done();
+  }
+});
+
+test('custom domains are proved by MX and the claimant’s own TXT token', async () => {
+  const t = scratchDir();
+  process.env.MAIL_DOMAIN = 'mboux.example';
+  process.env.MAIL_DATA_DIR = path.dirname(t.file);
+  const { hosting, resetHostingConfig } = await load('mailserver/config.js');
+  const { HostedMail, verificationName } = await load('mailserver/hosted.js');
+  resetHostingConfig();
+  const dns = { mx: {}, txt: {} };
+  const resolver = {
+    resolveMx: async (n) => dns.mx[n] ?? Promise.reject(Object.assign(new Error('nx'), { code: 'ENOTFOUND' })),
+    resolveTxt: async (n) => dns.txt[n] ?? Promise.reject(Object.assign(new Error('nx'), { code: 'ENODATA' })),
+  };
+  const h = new HostedMail(hosting(), { allAccounts: () => [] }, {}, { dnsChecks: true, resolver });
+  try {
+    h.dir.createMailbox({ address: 'alice@mboux.example', password: 'xxxxxxxx', quota: 0 });
+    h.dir.createMailbox({ address: 'mallory@mboux.example', password: 'xxxxxxxx', quota: 0 });
+    const real = h.claimDomain('family.example', 'alice@mboux.example');
+    const squat = h.claimDomain('family.example', 'mallory@mboux.example');
+    const recs = h.records('family.example', 'alice@mboux.example');
+    const proof = recs.find((r) => r.name === verificationName('family.example'));
+    assert.equal(proof.value, `mboux-verification=${real.token}`, 'the records list the claimant’s own token');
+    assert.ok(recs.some((r) => r.name === 'sig1._domainkey.family.example'), 'and its DKIM key, from the start');
+
+    let r = await h.checkDomain('family.example', 'alice@mboux.example');
+    assert.equal(r.ok, false);
+    assert.match(r.why, /no MX record/);
+    assert.match(r.why, /TXT record _mboux\.family\.example/);
+    dns.mx['family.example'] = [{ exchange: 'mail.mboux.example.', priority: 10 }];
+    r = await h.checkDomain('family.example', 'alice@mboux.example');
+    assert.equal(r.ok, false, 'MX alone isn’t proof');
+    assert.doesNotMatch(r.why, /MX/);
+    dns.txt['_mboux.family.example'] = [[`mboux-verification=${real.token.slice(0, 10)}`, real.token.slice(10)]];
+    r = await h.checkDomain('family.example', 'mallory@mboux.example');
+    assert.equal(r.ok, false, 'the squatter’s own token isn’t there');
+    assert.ok(!h.dir.receives('family.example'));
+    r = await h.checkDomain('family.example', 'alice@mboux.example');
+    assert.equal(r.ok, true, 'a TXT record split in several strings counts');
+    assert.ok(h.dir.receives('family.example'));
+    assert.equal(h.dir.domain('family.example').owner, 'alice@mboux.example');
+    assert.equal(h.dir.claim('family.example', 'mallory@mboux.example'), null);
+    assert.ok(squat.token);
+    dns.mx['other.example'] = [{ exchange: 'mx.elsewhere.example.', priority: 10 }];
+    h.claimDomain('other.example', 'alice@mboux.example');
+    r = await h.checkDomain('other.example', 'alice@mboux.example');
+    assert.match(r.why, /point at mx\.elsewhere\.example, not at mail\.mboux\.example/);
+  } finally {
+    h.close();
+    delete process.env.MAIL_DOMAIN;
+    delete process.env.MAIL_DATA_DIR;
+    resetHostingConfig();
+    t.done();
+  }
 });

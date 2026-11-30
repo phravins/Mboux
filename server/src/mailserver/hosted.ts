@@ -22,6 +22,16 @@ import { putActiveScript } from './managesieve';
 import type { HostingConfig } from './config';
 import type { Profile } from '../../../src/mail/types';
 
+/* The DNS lookups a custom domain's check needs (node:dns/promises; tests pass their own). */
+export interface Resolver {
+  resolveMx(name: string): Promise<{ exchange: string; priority: number }[]>;
+  resolveTxt(name: string): Promise<string[][]>;
+}
+
+/* The TXT record that proves a custom domain belongs to the person who added it. */
+export const verificationName = (domain: string) => `_mboux.${domain.toLowerCase()}`;
+export const verificationValue = (token: string) => `mboux-verification=${token}`;
+
 export const MAX_ALIASES = 10; // the app's limit too (SettingsModal.tsx)
 const MAX_RELAYS = 100;
 const SYSTEM_IDS = new Set(['inbox', 'drafts', 'sent', 'junk', 'trash', 'archive']);
@@ -44,13 +54,20 @@ export class HostedMail {
   private chains = new Map<string, Promise<void>>();
   /* The last script uploaded for each account, so an unchanged one isn't sent again. */
   private uploaded = new Map<string, string>();
+  /* Whether a Mboux user has two-factor sign-in on (security/twofactor.ts), set by the server. */
+  twoFactorOf: (userId: string) => boolean = () => false;
+
+  private readonly dnsChecks: boolean;
+  private readonly resolver: Resolver;
 
   constructor(
     readonly cfg: HostingConfig,
     private readonly store: Store,
     private readonly cache: MailCache,
-    private readonly dnsChecks = process.env.MAIL_DNS_CHECKS !== 'no',
+    o: { dnsChecks?: boolean; resolver?: Resolver } = {},
   ) {
+    this.dnsChecks = o.dnsChecks ?? process.env.MAIL_DNS_CHECKS !== 'no';
+    this.resolver = o.resolver ?? dns;
     this.dir = openDirectory(cfg);
   }
 
@@ -92,6 +109,30 @@ export class HostedMail {
       config: { imap: { ...this.cfg.publicImap, user }, smtp: { ...this.cfg.publicSmtp, user }, auth: 'password', savesSentCopy: false },
       source: 'hosted',
     };
+  }
+
+  /* ---------- how Mboux itself signs in ---------- */
+  /* Mboux's own app password for a hosted mailbox: what it signs in to Dovecot and Postfix with. The mailbox password
+     itself is never kept, and Mboux keeps working when two-factor sign-in stops that password working in mail apps.
+     A new one is made each time the person signs in; the one before stops working. */
+  connectSecret(email: string): string {
+    this.dir.revokeAppPasswords(email, 'mboux');
+    return this.dir.createAppPassword(email, 'Mboux', 'mboux').password;
+  }
+
+  /* Hosted accounts connected before app passwords existed kept the mailbox password: give them their own. */
+  migrateSecrets() {
+    for (const a of this.store.allAccounts()) {
+      if (!a.config.hosted || !this.dir.mailbox(a.email)) continue;
+      const pw = this.store.secret(a.id).password || '';
+      if (this.dir.checkAppPassword(a.email, pw) || !this.dir.checkPassword(a.email, pw)) continue;
+      this.store.setSecret(a.id, { ...this.store.secret(a.id), password: this.connectSecret(a.email) });
+    }
+  }
+
+  /* Two-factor sign-in on or off for the person: their mailboxes here follow (mail apps then need app passwords). */
+  setMfa(userId: string, on: boolean) {
+    for (const a of this.hostedAccounts(userId)) this.dir.setMfa(a.email, on);
   }
 
   /* ---------- new addresses ---------- */
@@ -136,6 +177,9 @@ export class HostedMail {
     const accounts = this.hostedAccounts(userId);
     if (!accounts.length) return;
     const primary = accounts[0].email;
+    // A mailbox connected after two-factor sign-in was turned on follows it too.
+    const mfa = this.twoFactorOf(userId);
+    for (const a of accounts) if (!!this.dir.mailbox(a.email)?.mfa !== mfa) this.dir.setMfa(a.email, mfa);
     const pf = this.store.userState(userId).profile;
     const notes: string[] = [];
     // What to take back out of the profile, applied to the newest copy of it at the end.
@@ -215,16 +259,22 @@ export class HostedMail {
       return null;
     }
     let fix: Profile['domain'] | undefined;
-    if (!row.active && d.verified) {
+    let active = !!row.active;
+    if (!active && d.verified) {
       // "Check Records" in the app: look at the domain's DNS for real.
-      const r = await this.checkDomain(name);
+      const r = await this.checkDomain(name, owner);
+      active = r.ok;
       if (!r.ok) {
         notes.push(r.why);
         fix = { ...d, name, verified: false };
       }
-    } else if (row.active && !d.verified) fix = { ...d, name, verified: true };
+    } else if (active && !d.verified) fix = { ...d, name, verified: true };
 
-    // Addresses at the domain deliver only once it is active (Postfix's queries check that).
+    // Addresses at the domain exist only once it is proved, so a claim can't hold anyone else's address.
+    if (!active) {
+      this.dir.syncAliases(owner, 'domain', []);
+      return fix;
+    }
     const want = (fix ?? d).addresses.map((a) => a.trim().toLowerCase());
     const wrong = want.filter((a) => domainOf(a) !== name);
     const r = this.dir.syncAliases(owner, 'domain', want.filter((a) => domainOf(a) === name).map((address) => ({ address, active: true })));
@@ -247,17 +297,35 @@ export class HostedMail {
   }
 
   /* Whether a custom domain's mail comes here; if so, it is switched on (and gets a DKIM key). */
-  async checkDomain(name: string): Promise<{ ok: true } | { ok: false; why: string }> {
+  /* Proves a claimed domain from its DNS: its MX record points here, and the TXT record holds this person's own token
+     (so whoever controls the domain gets it, not whoever claimed it first). Then it receives mail. */
+  async checkDomain(name: string, owner: string): Promise<{ ok: true } | { ok: false; why: string }> {
+    const d = name.toLowerCase();
+    const row = this.dir.domain(d)?.owner === owner.toLowerCase() ? this.dir.domain(d) : this.dir.claim(d, owner);
+    if (!row?.token) return { ok: false, why: `Add ${d} as your custom domain first.` };
     let r: { ok: true } | { ok: false; why: string } = { ok: true };
     if (this.dnsChecks) {
-      const mx = await dns.resolveMx(name).catch(() => [] as { exchange: string }[]);
+      const mx = await this.resolver.resolveMx(d).catch(() => [] as { exchange: string }[]);
       const hosts = mx.map((m) => m.exchange.toLowerCase().replace(/\.$/, '')).filter(Boolean);
-      if (!hosts.length) r = { ok: false, why: `${name} has no MX records yet. Add an MX record pointing at ${this.cfg.hostname}, then check again.` };
-      else if (!hosts.some((h) => this.cfg.mxHosts.includes(h)))
-        r = { ok: false, why: `The MX records of ${name} point at ${hosts.join(', ')}, not at ${this.cfg.hostname}. Change them, then check again (DNS changes can take a while).` };
+      const txt = (await this.resolver.resolveTxt(verificationName(d)).catch(() => [] as string[][])).map((parts) => parts.join(''));
+      const want = verificationValue(row.token);
+      const problems: string[] = [];
+      if (!hosts.length) problems.push(`it has no MX record yet: add one pointing at ${this.cfg.hostname}`);
+      else if (!hosts.some((h) => this.cfg.mxHosts.includes(h))) problems.push(`its MX records point at ${hosts.join(', ')}, not at ${this.cfg.hostname}`);
+      if (!txt.includes(want)) problems.push(`the TXT record ${verificationName(d)} doesn't say "${want}" yet`);
+      if (problems.length) r = { ok: false, why: `${d} isn't ready: ${problems.join(', and ')}. DNS changes can take a while to show.` };
     }
-    this.dir.setDomainActive(name, r.ok);
-    if (r.ok) ensureDkimKey(this.cfg.dkimDir, name, this.cfg.dkimSelector);
+    if (!r.ok) {
+      this.dir.markClaimChecked(d, owner);
+      return r;
+    }
+    try {
+      this.dir.activateDomain(d, owner);
+    } catch (e) {
+      if (e instanceof DirectoryError) return { ok: false, why: e.message };
+      throw e;
+    }
+    ensureDkimKey(this.cfg.dkimDir, d, this.cfg.dkimSelector);
     return r;
   }
 
@@ -296,8 +364,8 @@ export class HostedMail {
   }
 
   /* ---------- DNS records to publish ---------- */
-  records(domain: string): DnsRecord[] {
-    return dnsRecords(this.cfg, this.dir, domain);
+  records(domain: string, owner?: string): DnsRecord[] {
+    return dnsRecords(this.cfg, this.dir, domain, owner);
   }
 
   /* What the signed-in person's hosted mail looks like on the server. */
@@ -324,7 +392,9 @@ export class HostedMail {
               .aliasesOf(a.email)
               .filter((x) => x.kind !== 'system')
               .map((x) => ({ address: x.address, kind: x.kind, active: !!x.active && this.dir.receives(x.address.slice(x.address.indexOf('@') + 1)) })),
-            customDomain: custom ? { name: custom.name, active: !!custom.active, checked: custom.checked, records: this.records(custom.name) } : null,
+            customDomain: custom ? { name: custom.name, active: !!custom.active, checked: custom.checked, records: this.records(custom.name, a.email) } : null,
+            appPasswords: this.dir.appPasswords(a.email, 'app').map((x) => ({ id: x.id, name: x.name, created: x.created })),
+            twoFactor: !!m.mfa,
           };
         }),
       ),
@@ -351,9 +421,9 @@ export function openDirectory(cfg: HostingConfig, o: { quiet?: boolean } = {}): 
 }
 
 /* The DNS records a domain needs for mail to and from this server to work and be trusted. */
-export function dnsRecords(cfg: HostingConfig, dir: Directory, domain: string): DnsRecord[] {
+export function dnsRecords(cfg: HostingConfig, dir: Directory, domain: string, owner?: string): DnsRecord[] {
   const d = domain.toLowerCase();
-  const row = dir.domain(d);
+  const row = dir.domain(d) ?? (owner ? dir.claim(d, owner) : null);
   const dkim = dkimRecord(cfg.dkimDir, d, cfg.dkimSelector);
   const own = row?.kind === 'primary' || row?.kind === 'relay';
   const out: DnsRecord[] = [
@@ -364,6 +434,9 @@ export function dnsRecords(cfg: HostingConfig, dir: Directory, domain: string): 
     ...(dkim ? [{ type: 'TXT' as const, name: dkim.name, value: dkim.value, purpose: 'DKIM: the key outgoing mail is signed with' }] : []),
     { type: 'TXT', name: `_dmarc.${d}`, value: `v=DMARC1; p=quarantine; rua=mailto:dmarc@${cfg.domain}`, purpose: 'DMARC: what receivers do with mail that fails SPF and DKIM' },
   ];
+  // A custom domain: the record that proves it belongs to this person (their own token).
+  if (row?.kind === 'custom' && row.token && (!owner || row.owner?.toLowerCase() === owner.toLowerCase()))
+    out.unshift({ type: 'TXT', name: verificationName(d), value: verificationValue(row.token), purpose: 'Proves the domain is yours' });
   if (row?.kind === 'primary')
     out.push(
       { type: 'SRV', name: `_imaps._tcp.${d}`, value: `0 1 993 ${cfg.hostname}.`, purpose: 'Lets mail apps find the IMAP server (RFC 6186)' },

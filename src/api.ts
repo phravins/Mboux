@@ -32,6 +32,8 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public status: number,
+    /* The server needs a code from the person's authenticator app (two-factor sign-in). */
+    public needCode = false,
   ) {
     super(message);
   }
@@ -53,7 +55,7 @@ async function call<T>(method: string, url: string, token?: string, body?: unkno
     throw new ApiError("Can't reach the Mboux server. Check your connection.", 0);
   }
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new ApiError(data.error || 'Something went wrong.', r.status);
+  if (!r.ok) throw new ApiError(data.error || 'Something went wrong.', r.status, !!data.needCode);
   return data as T;
 }
 
@@ -77,6 +79,8 @@ export interface ConnectRequest {
   provider: Provider;
   email: string;
   password: string;
+  /* The code from an authenticator app, or a recovery code, when two-factor sign-in is on. */
+  code?: string;
   name?: string;
   imap?: ServerSettings;
   smtp?: ServerSettings;
@@ -88,7 +92,8 @@ export const connectAccount = (d: ConnectRequest, token?: string) =>
 export const signUp = (d: { email: string; password: string; name?: string }, token?: string) =>
   call<{ token?: string; me?: Person; account: AccountSummary }>('POST', '/api/signup', token, d);
 
-export const redeemSignInCode = (code: string) => call<{ token: string; me: Person }>('POST', '/api/signin-code', undefined, { code });
+export const redeemSignInCode = (code: string, otp?: string) =>
+  call<{ token: string; me: Person }>('POST', '/api/signin-code', undefined, { code, ...(otp ? { otp } : {}) });
 
 /* Google and Microsoft: off to their sign-in page; they send the browser back to /#signin=… */
 export function oauthUrl(provider: 'google' | 'microsoft', o: { hint?: string; token?: string } = {}) {
@@ -140,6 +145,9 @@ export interface HostedMailbox {
   quota: { used: number; limit: number | null } | null;
   addresses: { address: string; kind: 'alias' | 'relay' | 'domain'; active: boolean }[];
   customDomain: { name: string; active: boolean; checked: number | null; records: DnsRecord[] } | null;
+  appPasswords: { id: string; name: string; created: number }[];
+  /* Two-factor sign-in is on: mail apps need an app password. */
+  twoFactor: boolean;
 }
 export interface MailServerInfo {
   domain: string;
@@ -157,7 +165,27 @@ export const loadMailServer = (token: string) =>
     throw e;
   });
 export const changeMailPassword = (token: string, current: string, password: string, account?: string) =>
-  call<{ ok: true }>('POST', '/api/mailserver/password', token, { current, password, ...(account ? { account } : {}) });
+  call<{ ok: true; revokedAppPasswords: number }>('POST', '/api/mailserver/password', token, { current, password, ...(account ? { account } : {}) });
+export interface NewAppPassword {
+  id: string;
+  name: string;
+  created: number;
+  password: string;
+  user: string;
+  imap: Omit<ServerSettings, 'user'>;
+  smtp: Omit<ServerSettings, 'user'>;
+}
+export const createAppPassword = (token: string, name: string, account?: string) =>
+  call<NewAppPassword>('POST', '/api/mailserver/app-passwords', token, { name, ...(account ? { account } : {}) });
+export const revokeAppPassword = (token: string, id: string) => call<{ ok: true }>('DELETE', `/api/mailserver/app-passwords/${encodeURIComponent(id)}`, token);
+
+/* ---------- two-factor sign-in ---------- */
+export const loadSecurity = (token: string) => call<{ twoFactor: { enabled: boolean; recoveryCodesLeft: number } }>('GET', '/api/security', token);
+export const beginTwoFactor = (token: string) => call<{ secret: string; uri: string }>('POST', '/api/security/2fa/setup', token, {});
+export const enableTwoFactor = (token: string, code: string) => call<{ recoveryCodes: string[] }>('POST', '/api/security/2fa/enable', token, { code });
+export const disableTwoFactor = (token: string, code: string) => call<{ ok: true }>('POST', '/api/security/2fa/disable', token, { code });
+export const newRecoveryCodes = (token: string, code: string) => call<{ recoveryCodes: string[] }>('POST', '/api/security/recovery-codes', token, { code });
+
 export const checkCustomDomain = (token: string, name: string) =>
   call<{ name: string; active: boolean; problem?: string; records: DnsRecord[] }>('POST', '/api/mailserver/domain/check', token, { name });
 

@@ -193,7 +193,8 @@ docker compose exec mboux npm run mail -- add you@example.com --name "Your Name"
 
 Then sign in with that address through **Mboux Mail** (or let people create their own with `MAIL_SIGNUP=open`). The app's aliases, Hide My Address, custom domain, blocked
 senders, rules, forwarding and auto-reply now work on the server itself, for every mail app. Spam lands in Junk,
-viruses are refused, and moving mail in or out of Junk trains the spam filter.
+viruses are refused, and moving mail in or out of Junk trains the spam filter. Each phone or mail app can have
+its own revocable **app password**, and a custom domain is only switched on once its owner proves it with a TXT record.
 **[mailserver/README.md](mailserver/README.md)** covers DNS records, certificates, ports, settings and backups.
 
 ## ⚙️ Configuration
@@ -247,6 +248,7 @@ The browser never talks to a mail server directly. It sends small actions such a
 
 - Account passwords and OAuth refresh tokens are encrypted at rest with AES-256-GCM. They are never sent to the browser and never written to logs. Access tokens are kept in memory only.
 - Session tokens are stored as hashes.
+- **Two-factor sign-in** (Settings → Security): a code from an authenticator app, with 10 single-use recovery codes. It is asked for whenever someone signs in, with a password or with Google or Microsoft. For a mailbox on Mboux's own mail server it also stops the mailbox password working in other mail apps, which then use app passwords.
 - HTML mail is shown in a sandboxed frame with a strict Content Security Policy. Remote images load only if you turn that on in settings.
 - Run Mboux behind HTTPS (for example a reverse proxy such as Caddy or nginx) whenever it's reachable from anywhere other than your own machine. Back up `DATA_DIR`, and keep it private.
 

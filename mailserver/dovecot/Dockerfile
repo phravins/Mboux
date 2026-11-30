@@ -10,10 +10,10 @@ RUN apt-get update \
  && install -d -o 1000 -g 2525 -m 2750 /var/lib/mboux/directory \
  && install -d -m 0755 /usr/local/lib/dovecot/sieve-pipe
 COPY dovecot/dovecot.conf /etc/dovecot/dovecot.conf.in
-COPY dovecot/dovecot-sql.conf.ext /etc/dovecot/
+COPY dovecot/dovecot-sql.conf.ext dovecot/dovecot-sql-app.conf.ext /etc/dovecot/
 COPY dovecot/sieve/ /etc/dovecot/sieve/
 COPY dovecot/rspamd-learn /usr/local/lib/dovecot/rspamd-learn.in
 COPY common/mboux-tls.sh common/mboux-tls-watch.sh common/wait-for-directory.sh dovecot/entrypoint.sh /usr/local/bin/
-RUN chmod 0640 /etc/dovecot/dovecot-sql.conf.ext && chgrp dovecot /etc/dovecot/dovecot-sql.conf.ext
+RUN chmod 0640 /etc/dovecot/dovecot-sql*.conf.ext && chgrp dovecot /etc/dovecot/dovecot-sql*.conf.ext
 EXPOSE 993
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

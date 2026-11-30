@@ -3,10 +3,12 @@ driver = sqlite
 connect = /var/lib/mboux/directory/directory.db
 default_pass_scheme = SHA512-CRYPT
 
+# The mailbox password. With two-factor sign-in on (mfa = 1), mail apps must use an app password instead
+# (dovecot-sql-app.conf.ext); the mailbox password then only signs in to Mboux, together with the second factor.
 password_query = \
   SELECT m.address AS user, m.password AS password \
   FROM mailboxes m JOIN domains d ON d.name = m.domain \
-  WHERE m.address = '%Lu' AND m.active = 1 AND d.active = 1
+  WHERE m.address = '%Lu' AND m.active = 1 AND d.active = 1 AND m.mfa = 0
 
 # The storage limit is in bytes; 0 means none.
 user_query = \

@@ -3,7 +3,8 @@ import type http from 'node:http';
 import zlib from 'node:zlib';
 
 export class HttpError extends Error {
-  constructor(readonly status: number, message: string) {
+  /* `extra` is sent with the error, for the app to act on (for example needCode: a second factor is needed). */
+  constructor(readonly status: number, message: string, readonly extra?: Record<string, unknown>) {
     super(message);
   }
 }

@@ -1,7 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Alias, HiddenAddress, MailState, Plan, Person, Profile as ProfileT } from './types';
 import { IBack, IClose, ICheck, IPlus, MbouxLogo } from '../Icons';
-import { changeMailPassword, checkCustomDomain, endSessions, listSessions, type HostedMailbox, type MailServerInfo, type RemoteSession } from '../api';
+import {
+  beginTwoFactor,
+  changeMailPassword,
+  checkCustomDomain,
+  createAppPassword,
+  disableTwoFactor,
+  enableTwoFactor,
+  endSessions,
+  listSessions,
+  loadSecurity,
+  newRecoveryCodes,
+  revokeAppPassword,
+  type HostedMailbox,
+  type MailServerInfo,
+  type NewAppPassword,
+  type RemoteSession,
+} from '../api';
 import { uid } from './reducer';
 import { fileSize, initials } from './util';
 
@@ -229,6 +245,8 @@ export default function Profile(p: Props) {
               onSignOut={p.onSignOut}
             />
 
+            {hosted && p.token && <AppPasswords token={p.token} mailbox={hosted} onToast={p.onToast} />}
+
             {ownMail && (
               <>
                 <Aliases pf={pf} domain={domain} onPatch={p.onPatch} onToast={p.onToast} />
@@ -424,6 +442,7 @@ function Security({
         </div>
       </div>
       {hosted && token && <ChangePassword token={token} mailbox={hosted} onToast={onToast} />}
+      {token && <TwoFactorSection token={token} hosted={!!hosted} onToast={onToast} />}
 
       <button
         className="pf-btn danger"
@@ -461,8 +480,8 @@ function ChangePassword({ token, mailbox, onToast }: { token: string; mailbox: H
         setBusy(true);
         setErr('');
         try {
-          await changeMailPassword(token, f.current, f.next, mailbox.accountId);
-          onToast('Password changed. Use the new one in your other mail apps too');
+          const r = await changeMailPassword(token, f.current, f.next, mailbox.accountId);
+          onToast(r.revokedAppPasswords ? `Password changed. Your ${r.revokedAppPasswords} app password${r.revokedAppPasswords > 1 ? 's were' : ' was'} revoked: make new ones for your mail apps` : 'Password changed');
           setF({ current: '', next: '', again: '' });
           setOpen(false);
         } catch (x) {
@@ -485,6 +504,288 @@ function ChangePassword({ token, mailbox, onToast }: { token: string; mailbox: H
         </button>
       </div>
     </form>
+  );
+}
+
+/* Two-factor sign-in: a code from an authenticator app at every sign-in, with recovery codes for a lost phone. */
+function TwoFactorSection({ token, hosted, onToast }: { token: string; hosted: boolean; onToast: (t: string) => void }) {
+  const [status, setStatus] = useState<{ enabled: boolean; recoveryCodesLeft: number } | null>(null);
+  const [mode, setMode] = useState<'idle' | 'setup' | 'codes' | 'disable' | 'regen'>('idle');
+  const [setup, setSetup] = useState<{ secret: string; uri: string } | null>(null);
+  const [codes, setCodes] = useState<string[]>([]);
+  const [code, setCode] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const reload = () => void loadSecurity(token).then((r) => setStatus(r.twoFactor), () => undefined);
+  useEffect(reload, [token]);
+  const reset = () => (setMode('idle'), setCode(''), setErr(''), setSetup(null));
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setErr('');
+    try {
+      await fn();
+    } catch (x) {
+      setErr((x as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!status) return null;
+  const copy = (text: string, what: string) => {
+    void navigator.clipboard?.writeText(text).catch(() => undefined);
+    onToast(`${what} copied`);
+  };
+  const codeInput = (
+    <input
+      autoFocus
+      placeholder="6-digit code"
+      inputMode="numeric"
+      autoComplete="one-time-code"
+      value={code}
+      onChange={(e) => setCode(e.target.value.replace(/[^0-9a-zA-Z-]/g, '').slice(0, 12))}
+      aria-label="Code from your authenticator app"
+    />
+  );
+
+  return (
+    <>
+      <div className="pf-item">
+        <div>
+          <div className="pf-item-title">Two-factor sign-in</div>
+          <div className={`pf-item-sub ${status.enabled ? 'ok' : ''}`}>
+            {status.enabled
+              ? `On. Signing in also asks for a code from your authenticator app. ${status.recoveryCodesLeft} recovery code${status.recoveryCodesLeft === 1 ? '' : 's'} left.`
+              : 'Off. Turn it on to ask for a code from an authenticator app whenever you sign in.'}
+            {status.enabled && hosted ? ' Mail apps on your phone and computer need an app password.' : ''}
+          </div>
+        </div>
+      </div>
+
+      {mode === 'idle' && !status.enabled && (
+        <button className="pf-btn" style={{ marginRight: 8 }} disabled={busy} onClick={() => run(async () => (setSetup(await beginTwoFactor(token)), setMode('setup')))}>
+          Turn On Two-Factor Sign-In
+        </button>
+      )}
+      {mode === 'idle' && status.enabled && (
+        <>
+          <button className="pf-btn" style={{ marginRight: 8 }} onClick={() => setMode('regen')}>
+            New Recovery Codes
+          </button>
+          <button className="pf-btn danger" style={{ marginRight: 8 }} onClick={() => setMode('disable')}>
+            Turn Off Two-Factor Sign-In
+          </button>
+        </>
+      )}
+
+      {mode === 'setup' && setup && (
+        <form
+          className="pf-form pf-add"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run(async () => {
+              const r = await enableTwoFactor(token, code);
+              setCodes(r.recoveryCodes);
+              setCode('');
+              setMode('codes');
+              reload();
+              onToast('Two-factor sign-in is on');
+            });
+          }}
+        >
+          <p className="pf-muted">
+            In your authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, Apple Passwords and others), add an account with this setup key,
+            then enter the code it shows.
+          </p>
+          <div className="pf-generated">
+            <span className="mono">{setup.secret.match(/.{1,4}/g)!.join(' ')}</span>
+            <button type="button" className="pf-link" onClick={() => copy(setup.secret, 'Setup key')}>
+              Copy
+            </button>
+          </div>
+          <a className="pf-link" href={setup.uri}>
+            On this phone? Open it in your authenticator app
+          </a>
+          {codeInput}
+          {err && <div className="pf-error">{err}</div>}
+          <div className="pf-actions">
+            <button type="button" className="pf-btn" onClick={reset}>
+              Cancel
+            </button>
+            <button className="pf-btn primary" disabled={busy || code.length < 6}>
+              Turn On
+            </button>
+          </div>
+        </form>
+      )}
+
+      {mode === 'codes' && (
+        <div className="pf-form pf-add">
+          <p className="pf-muted">
+            Your recovery codes. If you lose your phone, each one signs you in once instead of a code from the app. Keep them somewhere safe: they are shown only now.
+          </p>
+          <ul className="pf-list">
+            {codes.map((c) => (
+              <li key={c}>
+                <span className="mono">{c}</span>
+              </li>
+            ))}
+          </ul>
+          <div className="pf-actions">
+            <button type="button" className="pf-btn" onClick={() => copy(codes.join('\n'), 'Recovery codes')}>
+              Copy
+            </button>
+            <button type="button" className="pf-btn primary" onClick={() => (setCodes([]), reset())}>
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+
+      {(mode === 'disable' || mode === 'regen') && (
+        <form
+          className="pf-form pf-add"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run(async () => {
+              if (mode === 'disable') {
+                await disableTwoFactor(token, code);
+                onToast('Two-factor sign-in is off');
+                reset();
+              } else {
+                const r = await newRecoveryCodes(token, code);
+                setCodes(r.recoveryCodes);
+                setCode('');
+                setMode('codes');
+              }
+              reload();
+            });
+          }}
+        >
+          <p className="pf-muted">
+            {mode === 'disable' ? 'To turn it off, enter a code from your authenticator app or a recovery code.' : 'Enter a code from your authenticator app. Your old recovery codes stop working.'}
+          </p>
+          {codeInput}
+          {err && <div className="pf-error">{err}</div>}
+          <div className="pf-actions">
+            <button type="button" className="pf-btn" onClick={reset}>
+              Cancel
+            </button>
+            <button className={`pf-btn ${mode === 'disable' ? 'danger' : 'primary'}`} disabled={busy || code.length < 6}>
+              {mode === 'disable' ? 'Turn Off' : 'Make New Codes'}
+            </button>
+          </div>
+        </form>
+      )}
+    </>
+  );
+}
+
+/* ---------------- App passwords (a hosted mailbox) ---------------- */
+function AppPasswords({ token, mailbox, onToast }: { token: string; mailbox: HostedMailbox; onToast: (t: string) => void }) {
+  const [list, setList] = useState(mailbox.appPasswords);
+  const [adding, setAdding] = useState(false);
+  const [name, setName] = useState('');
+  const [made, setMade] = useState<NewAppPassword | null>(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => setList(mailbox.appPasswords), [mailbox.appPasswords]);
+  const sec = (s: { security: string }) => (s.security === 'tls' ? 'SSL/TLS' : s.security === 'starttls' ? 'STARTTLS' : 'none');
+
+  return (
+    <Card title="App Passwords" action={<span className="pf-count">{list.length}</span>}>
+      <p className="pf-muted">
+        Mail apps on your phone and computer sign in with an app password instead of your Mboux password. Make one for each app, and revoke it if you stop using
+        the app or lose the device.{mailbox.twoFactor ? ' With two-factor sign-in on, your Mboux password doesn’t work in mail apps at all.' : ''}
+      </p>
+      {list.length > 0 && (
+        <ul className="pf-list">
+          {list.map((a) => (
+            <li key={a.id}>
+              <div className="pf-li-main">
+                <div className="pf-item-title">{a.name}</div>
+                <div className="pf-item-sub">Made {new Date(a.created).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</div>
+              </div>
+              <button
+                className="pf-x"
+                aria-label={`Revoke ${a.name}`}
+                onClick={async () => {
+                  if (!window.confirm(`Revoke the app password for ${a.name}? That app will stop getting mail until you give it a new one.`)) return;
+                  try {
+                    await revokeAppPassword(token, a.id);
+                    setList((l) => l.filter((x) => x.id !== a.id));
+                    onToast('App password revoked');
+                  } catch (x) {
+                    onToast((x as Error).message);
+                  }
+                }}
+              >
+                <IClose size={11} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {made ? (
+        <div className="pf-form pf-add">
+          <p className="pf-muted">The app password for {made.name}. Type it in the app now: it won’t be shown again.</p>
+          <div className="pf-generated">
+            <span className="mono">{made.password}</span>
+            <button
+              type="button"
+              className="pf-link"
+              onClick={() => {
+                void navigator.clipboard?.writeText(made.password).catch(() => undefined);
+                onToast('App password copied');
+              }}
+            >
+              Copy
+            </button>
+          </div>
+          <p className="pf-muted">
+            In the app use <strong>{made.user}</strong> as the user name. Incoming (IMAP): {made.imap.host}, port {made.imap.port}, {sec(made.imap)}. Outgoing (SMTP):{' '}
+            {made.smtp.host}, port {made.smtp.port}, {sec(made.smtp)}.
+          </p>
+          <div className="pf-actions">
+            <button type="button" className="pf-btn primary" onClick={() => (setMade(null), setAdding(false), setName(''))}>
+              Done
+            </button>
+          </div>
+        </div>
+      ) : adding ? (
+        <form
+          className="pf-form pf-add"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setBusy(true);
+            setErr('');
+            try {
+              const r = await createAppPassword(token, name.trim() || 'Mail app', mailbox.accountId);
+              setMade(r);
+              setList((l) => [...l, { id: r.id, name: r.name, created: r.created }]);
+            } catch (x) {
+              setErr((x as Error).message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <input autoFocus placeholder="App or device, for example iPhone Mail" value={name} onChange={(e) => setName(e.target.value)} maxLength={60} aria-label="App or device" />
+          {err && <div className="pf-error">{err}</div>}
+          <div className="pf-actions">
+            <button type="button" className="pf-btn" onClick={() => (setAdding(false), setErr(''))}>
+              Cancel
+            </button>
+            <button className="pf-btn primary" disabled={busy}>
+              Create
+            </button>
+          </div>
+        </form>
+      ) : (
+        <button className="pf-btn" onClick={() => setAdding(true)}>
+          <IPlus size={14} /> Create App Password
+        </button>
+      )}
+    </Card>
   );
 }
 
