@@ -35,6 +35,16 @@ const portOpen = (port) =>
     s.once('error', () => res(false));
   });
 
+const imapGreets = (port) =>
+  new Promise((res) => {
+    const s = net.connect(port, MAIL_HOST);
+    const done = (ok) => (s.destroy(), res(ok));
+    s.setTimeout(3000, () => done(false));
+    s.once('data', (d) => done(/^\* OK/.test(String(d))));
+    s.once('error', () => done(false));
+    s.once('close', () => done(false));
+  });
+
 /* ---------- GreenMail ---------- */
 let startedGreenmail = false;
 if (!(await portOpen(3143))) {
@@ -46,8 +56,8 @@ if (!(await portOpen(3143))) {
     'greenmail/standalone:2.1.3',
   ], { stdio: 'ignore' });
   startedGreenmail = true;
-  for (let i = 0; i < 60 && !(await portOpen(3143)); i++) await wait(500);
-  await wait(1500);
+  // Docker accepts connections before GreenMail itself is up, so wait for its IMAP greeting, not just the port.
+  for (let i = 0; i < 120 && !(await imapGreets(3143)); i++) await wait(500);
 }
 
 /* ---------- direct IMAP access, to check what really happened on the server ---------- */

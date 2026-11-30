@@ -67,7 +67,8 @@ export class Outbox {
     const message: Message = {
       ...m,
       accountId: acc.id,
-      from: { email: acc.email, name: m.from?.name || acc.name },
+      // A hosted mailbox may send from its aliases, relay and custom-domain addresses (Postfix checks the same).
+      from: { email: m.from?.email && this.svc.sendsAs(acc, m.from.email) ? m.from.email.toLowerCase() : acc.email, name: m.from?.name || acc.name },
       messageId: msgid,
       ...(inReplyTo ? { inReplyTo, references } : {}),
       read: true,

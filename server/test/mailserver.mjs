@@ -251,6 +251,15 @@ try {
   const toldHam = () => learned() > n1 || compose(['logs', 'rspamd']).split('\n').some((l) => l.includes(learnMid) && /already learned as ham/.test(l));
   check('moving it out again teaches Rspamd it is not', !!(await until(async () => toldHam(), 90_000, 1000)));
 
+  /* ---------- a custom domain nobody has verified can't be used to send ---------- */
+  // Claimed through the API without its DNS being checked (only possible with MAIL_DNS_CHECKS=yes in real life, so
+  // the directory is changed here directly, as a claim that hasn't been verified yet).
+  compose(['exec', '-T', 'mboux', 'node', '-e',
+    `const {Directory}=require('./server/dist/server/src/mailserver/directory.js');const d=new Directory('/var/lib/mboux/directory/directory.db');` +
+    `d.claimDomain('not-mine.example','${BOB}');d.syncAliases('${BOB}','domain',[{address:'ceo@not-mine.example',active:true}]);d.close();`]);
+  check('nobody can send as an address at an unverified domain', /^553/.test(await submit(BOB, PW.bob, { from: 'ceo@not-mine.example', to: ALICE, subject: 'Spoof', text: 'x' })));
+  check('… and mail to it is refused', /^55\d/.test(await inbound({ to: 'ceo@not-mine.example', subject: 'x', text: 'x' })));
+
   /* ---------- Hide My Address and a custom domain ---------- */
   const relay = `quiet_otter_${tag.slice(-4)}@${env.MAIL_RELAY_DOMAIN || `privaterelay.${D}`}`;
   const paused = `misty_maple_${tag.slice(-4)}@${env.MAIL_RELAY_DOMAIN || `privaterelay.${D}`}`;
