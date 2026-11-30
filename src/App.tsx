@@ -3,7 +3,7 @@ import Landing from './landing/Landing';
 import SignIn, { type SignedIn } from './auth/SignIn';
 import MailApp from './mail/MailApp';
 import { loadSession, saveSession, clearSession, Session } from './auth/session';
-import { redeemSignInCode, serverHealth, signOutRemote } from './api';
+import { redeemSignInCode, serverHealth, signOutRemote, type ApiError } from './api';
 
 /* What Google or Microsoft sent the browser back with (see /api/oauth/…/callback). */
 function readReturn(): { code?: string; error?: string; added?: boolean } {
@@ -37,6 +37,8 @@ export default function App() {
   const [signingIn, setSigningIn] = useState(!!ret.error);
   const [signInError, setSignInError] = useState(ret.error);
   const [leaving, setLeaving] = useState(false);
+  // Back from Google or Microsoft to an account with two-factor sign-in: the sign-in code waits for its second factor.
+  const [pendingCode, setPendingCode] = useState<string | undefined>();
 
   useEffect(() => {
     document.title = session ? 'Mboux Mail - Inbox' : 'Mboux Mail';
@@ -67,7 +69,8 @@ export default function App() {
         setSession(s);
       })
       .catch((e) => {
-        setSignInError((e as Error).message);
+        if ((e as ApiError).needCode) setPendingCode(ret.code);
+        else setSignInError((e as Error).message);
         setSigningIn(true);
       });
   }, [ret.code]);
@@ -96,9 +99,11 @@ export default function App() {
         <SignIn
           closing={leaving}
           initialError={signInError}
+          signinCode={pendingCode}
           onCancel={() => {
             setSigningIn(false);
             setSignInError(undefined);
+            setPendingCode(undefined);
           }}
           onSignedIn={signedIn}
           onDemo={() => {

@@ -13,6 +13,7 @@ import tls from 'node:tls';
 import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
 
@@ -78,6 +79,14 @@ async function api(method, p, token, body) {
   });
   return { status: r.status, data: await r.json().catch(() => ({})) };
 }
+/* Sign-in routes allow ten tries at once, then one every six seconds; this test makes more than ten in a row. */
+async function apiPatient(method, p, token, body) {
+  for (let i = 0; ; i++) {
+    const r = await api(method, p, token, body);
+    if (r.status !== 429 || i === 5) return r;
+    await new Promise((ok) => setTimeout(ok, 6500));
+  }
+}
 const actions = (token, list) => api('POST', '/api/actions', token, { clientId: 'mailserver-test', actions: list });
 
 /* Over IMAPS, as any mail app would. The test stack's certificate is self-signed, so it isn't checked here. */
@@ -128,6 +137,20 @@ const submit = (user, pass, m, port = env.SUBMISSION_PORT) =>
       () => 'accepted',
       (e) => `${e.responseCode || ''} ${e.response || e.message}`,
     );
+/* An authenticator app's code (RFC 6238), written here independently of the server's. */
+function totpCode(base32Secret, step) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = '';
+  for (const ch of base32Secret) bits += alphabet.indexOf(ch).toString(2).padStart(5, '0');
+  const key = Buffer.from(bits.match(/.{8}/g).map((b) => parseInt(b, 2)));
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(step));
+  const h = crypto.createHmac('sha1', key).update(msg).digest();
+  const o = h[h.length - 1] & 15;
+  return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, '0');
+}
+const imapOk = (user, pass) => imap(user, pass, async () => true).catch(() => false);
+
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
 try {
@@ -348,6 +371,41 @@ try {
   check('… the old one stops working', await imap(ALICE, PW.alice, async () => false).catch(() => true));
   PW.alice = 'alice-password-2';
   check('… and Mboux stays connected', !!(await until(async () => (await api('GET', '/api/accounts', T)).data.accounts?.[0]?.status === 'online', 30_000)));
+
+  /* ---------- app passwords ---------- */
+  const ap = await api('POST', '/api/mailserver/app-passwords', T, { name: 'Test phone' });
+  check('an app password can be made', ap.status === 200 && /^[a-z]{4}(-[a-z]{4}){3}$/.test(ap.data.password ?? ''), JSON.stringify(ap.data));
+  check('… it signs in to IMAP', await imapOk(ALICE, ap.data.password));
+  check('… typed without its dashes too', await imapOk(ALICE, ap.data.password.replace(/-/g, '')));
+  check('… and sends over SMTP', (await submit(ALICE, ap.data.password, { from: ALICE, to: BOB, subject: `Via an app password ${tag}`, text: 'x' }, env.SUBMISSIONS_PORT)) === 'accepted');
+  check('the account page lists it (without the password)', JSON.stringify((await api('GET', '/api/mailserver', T)).data.mailboxes[0].appPasswords).includes('Test phone') && !JSON.stringify((await api('GET', '/api/mailserver', T)).data).includes(ap.data.password));
+
+  /* ---------- two-factor sign-in ---------- */
+  const setup = await api('POST', '/api/security/2fa/setup', T, {});
+  check('turning on two-factor sign-in gives a key for the authenticator app', setup.status === 200 && /^[A-Z2-7]{32}$/.test(setup.data.secret ?? '') && setup.data.uri.startsWith('otpauth://totp/'));
+  check('… a wrong code doesn’t turn it on', (await apiPatient('POST', '/api/security/2fa/enable', T, { code: '000000' })).status === 400);
+  const step = Math.floor(Date.now() / 30000);
+  const en = await apiPatient('POST', '/api/security/2fa/enable', T, { code: totpCode(setup.data.secret, step) });
+  check('… the right one does, and gives 10 recovery codes', en.status === 200 && en.data.recoveryCodes?.length === 10, JSON.stringify(en.data));
+  check('then the mailbox password no longer works in mail apps', !(await imapOk(ALICE, PW.alice)));
+  check('… app passwords still do', await imapOk(ALICE, ap.data.password));
+  const subject2fa = `Sent with two-factor on ${tag}`;
+  await actions(T, [{ type: 'upsert', message: { id: `m-${unique()}`, folder: 'sent', from: { name: 'Alice', email: ALICE }, to: [{ name: 'Bob', email: BOB }], cc: [], subject: subject2fa, body: 'x', date: Date.now(), read: true, flag: null } }]);
+  check('… and Mboux itself keeps sending (it has an app password of its own)', !!(await findIn(BOB, PW.bob, 'INBOX', subject2fa)));
+  const noCode = await apiPatient('POST', '/api/connect', null, { provider: 'other', email: ALICE, password: PW.alice });
+  check('signing in now asks for a code', noCode.status === 401 && noCode.data.needCode === true, JSON.stringify(noCode));
+  check('… refuses a wrong one', (await apiPatient('POST', '/api/connect', null, { provider: 'other', email: ALICE, password: PW.alice, code: '123456' })).data.needCode === true);
+  const signInCode = totpCode(setup.data.secret, step + 1);
+  const withCode = await apiPatient('POST', '/api/connect', null, { provider: 'other', email: ALICE, password: PW.alice, code: signInCode });
+  check('… and signs in with the right one', withCode.status === 200 && !!withCode.data.token, JSON.stringify(withCode.data));
+  check('… which works only once', (await apiPatient('POST', '/api/connect', null, { provider: 'other', email: ALICE, password: PW.alice, code: signInCode })).status === 401);
+  const rc = en.data.recoveryCodes[0];
+  check('a recovery code signs in instead', (await apiPatient('POST', '/api/connect', null, { provider: 'other', email: ALICE, password: PW.alice, code: rc })).status === 200);
+  check('… once', (await apiPatient('POST', '/api/connect', null, { provider: 'other', email: ALICE, password: PW.alice, code: rc })).status === 401);
+  check('a wrong password is still refused before any code is asked for', (await apiPatient('POST', '/api/connect', null, { provider: 'other', email: ALICE, password: 'wrong', code: en.data.recoveryCodes[1] })).data.needCode !== true);
+  check('revoking an app password signs that app out', (await api('DELETE', `/api/mailserver/app-passwords/${ap.data.id}`, T)).status === 200 && !(await imapOk(ALICE, ap.data.password)));
+  check('two-factor sign-in turns off with a recovery code', (await apiPatient('POST', '/api/security/2fa/disable', T, { code: en.data.recoveryCodes[2] })).status === 200);
+  check('… and the mailbox password works in mail apps again', await imapOk(ALICE, PW.alice));
 
   /* ---------- ClamAV unavailable: nothing gets in unscanned ---------- */
   compose(['stop', 'clamav']);

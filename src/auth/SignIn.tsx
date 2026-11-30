@@ -4,6 +4,7 @@ import {
   connectAccount,
   discover,
   oauthUrl,
+  redeemSignInCode,
   serverHealth,
   signUp,
   type ApiError,
@@ -13,7 +14,7 @@ import {
 } from '../api';
 import type { AccountSummary, Person, Provider } from '../mail/types';
 
-type Step = 'choose' | 'password' | 'manual' | 'checking' | 'create';
+type Step = 'choose' | 'password' | 'manual' | 'checking' | 'create' | 'code';
 
 interface ProviderInfo {
   id: Provider;
@@ -76,6 +77,7 @@ export default function SignIn({
   onSignedIn,
   onAdded,
   onDemo,
+  signinCode,
 }: {
   /* "signin": the mailbox is the way in. "add": connect another mailbox while signed in. */
   mode?: 'signin' | 'add';
@@ -86,9 +88,14 @@ export default function SignIn({
   onSignedIn?: (s: SignedIn) => void;
   onAdded?: (a: AccountSummary) => void;
   onDemo?: () => void;
+  /* Back from Google or Microsoft to an account with two-factor sign-in: the one-time sign-in code still to redeem. */
+  signinCode?: string;
 }) {
   const [health, setHealth] = useState<Health | null | undefined>(undefined);
-  const [step, setStep] = useState<Step>('choose');
+  const [step, setStep] = useState<Step>(signinCode ? 'code' : 'choose');
+  // Two-factor sign-in: the code, and what to finish once it's entered.
+  const [otp, setOtp] = useState('');
+  const [codeFor, setCodeFor] = useState<'password' | 'manual' | 'oauth'>(signinCode ? 'oauth' : 'password');
   const [provider, setProvider] = useState<ProviderInfo>(PROVIDERS[4]);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -204,6 +211,7 @@ export default function SignIn({
           password,
           name: name.trim() || undefined,
           ...(manual ? { imap: { ...imap, user: imap.user.trim() || addr }, smtp: { ...smtp, user: smtp.user.trim() || addr } } : {}),
+          ...(otp.trim() ? { code: otp.trim() } : {}),
         },
         mode === 'add' ? token : undefined,
       );
@@ -213,6 +221,13 @@ export default function SignIn({
     } catch (e) {
       window.clearTimeout(t);
       const err = e as ApiError;
+      if (err.needCode) {
+        // Two-factor sign-in: the password was right; now the code.
+        setCodeFor(manual ? 'manual' : 'password');
+        setError(otp.trim() ? err.message : '');
+        setStep('code');
+        return;
+      }
       setStep(back);
       if (err.status === 422) {
         setError(err.message);
@@ -224,6 +239,22 @@ export default function SignIn({
           ? `${err.message} ${provider.id === 'icloud' || provider.id === 'yahoo' ? 'Use an app password, not your normal password.' : ''}`.trim()
           : err.message,
       );
+    }
+  };
+
+  /* The second factor: finish the password sign-in, or the Google/Microsoft one. */
+  const submitCode = async () => {
+    if (!otp.trim()) return setError('Enter the code from your authenticator app.');
+    setError('');
+    if (codeFor !== 'oauth') return connect(codeFor === 'manual');
+    setBusy(true);
+    try {
+      const r = await redeemSignInCode(signinCode!, otp.trim());
+      onSignedIn?.({ token: r.token, me: r.me });
+    } catch (e) {
+      setError((e as ApiError).message);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -257,7 +288,9 @@ export default function SignIn({
           ? 'Connecting…'
           : step === 'create'
             ? 'Create a Mboux Address'
-            : provider.label;
+            : step === 'code'
+              ? 'Two-Factor Sign-In'
+              : provider.label;
 
   return (
     <div className={`signin-backdrop ${leaving ? 'leaving' : ''} ${closing ? 'success' : ''}`}>
@@ -267,19 +300,20 @@ export default function SignIn({
             <IClose size={14} />
           </button>
         )}
-        {(step === 'password' || step === 'manual' || step === 'create') && (
+        {(step === 'password' || step === 'manual' || step === 'create' || (step === 'code' && codeFor !== 'oauth')) && (
           <button
             className="signin-back"
             onClick={() => {
               setError('');
-              setStep(step === 'manual' ? manualFrom : step === 'create' ? 'password' : 'choose');
+              setOtp('');
+              setStep(step === 'manual' ? manualFrom : step === 'create' ? 'password' : step === 'code' ? codeFor === 'manual' ? 'manual' : 'password' : 'choose');
             }}
           >
             ‹ Back
           </button>
         )}
         <div className="signin-icon">
-          {step === 'choose' || step === 'checking' || step === 'create' || provider.hosted ? (
+          {step === 'choose' || step === 'checking' || step === 'create' || step === 'code' || provider.hosted ? (
             <MbouxLogo size={64} />
           ) : (
             <span className="prov-mark big" style={{ background: provider.tint }}>
@@ -386,6 +420,37 @@ export default function SignIn({
                 Create a Mboux address
               </button>
             )}
+          </form>
+        )}
+
+        {step === 'code' && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitCode();
+            }}
+            noValidate
+          >
+            <p className="signin-sub">Two-factor sign-in is on for this account. Enter the 6-digit code from your authenticator app, or one of your recovery codes.</p>
+            <div className="field-stack">
+              <input
+                className="field"
+                autoFocus
+                placeholder="Code"
+                value={otp}
+                onChange={(e) => setOtp(e.target.value.replace(/[^0-9a-zA-Z-]/g, '').slice(0, 12))}
+                autoComplete="one-time-code"
+                autoCapitalize="off"
+                spellCheck={false}
+                aria-label="Code"
+              />
+            </div>
+            <div className={`signin-error ${error ? 'show' : ''}`} role="alert">
+              {error}
+            </div>
+            <button className="signin-primary" disabled={busy}>
+              {busy ? <span className="spinner light" /> : 'Verify'}
+            </button>
           </form>
         )}
 

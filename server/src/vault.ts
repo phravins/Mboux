@@ -7,6 +7,8 @@ import path from 'node:path';
 export interface Secret {
   password?: string;
   refreshToken?: string;
+  /* A two-factor secret (security/twofactor.ts). */
+  totp?: string;
 }
 
 let key: Buffer | null = null;

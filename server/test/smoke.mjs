@@ -2,6 +2,7 @@
 // Starts GreenMail unless something already listens on 3143, starts Mboux with a throwaway data folder,
 // connects an account, and checks mail in both directions through the API and directly over IMAP.
 import { spawn, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import { rmSync } from 'node:fs';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -114,6 +115,19 @@ async function ready() {
     } catch {}
     await wait(150);
   }
+}
+
+/* An authenticator app's code (RFC 6238), written here independently of the server's. */
+function totpCode(base32Secret, step) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = '';
+  for (const ch of base32Secret) bits += alphabet.indexOf(ch).toString(2).padStart(5, '0');
+  const key = Buffer.from(bits.match(/.{8}/g).map((b) => parseInt(b, 2)));
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(step));
+  const h = crypto.createHmac('sha1', key).update(msg).digest();
+  const o = h[h.length - 1] & 15;
+  return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, '0');
 }
 
 const j = async (method, url, body, token) => {
@@ -341,6 +355,19 @@ try {
 
   const accounts = await j('GET', '/api/accounts', null, token);
   check('account list has no secrets', accounts.status === 200 && !JSON.stringify(accounts.data).includes('"pw"'));
+
+  // Two-factor sign-in works for any account, not only mailboxes on Mboux's own server.
+  const setup = await j('POST', '/api/security/2fa/setup', {}, token);
+  const step = Math.floor(Date.now() / 30000);
+  const en = await j('POST', '/api/security/2fa/enable', { code: totpCode(setup.data?.secret ?? '', step) }, token);
+  check('two-factor sign-in turns on for an IMAP account', en.status === 200 && en.data.recoveryCodes?.length === 10, JSON.stringify(en.data));
+  const noCode = await j('POST', '/api/connect', { ...manual, password: 'pw' });
+  check('… signing in then asks for a code', noCode.status === 401 && noCode.data?.needCode === true, JSON.stringify(noCode.data));
+  const withCode = await j('POST', '/api/connect', { ...manual, password: 'pw', code: totpCode(setup.data.secret, step + 1) });
+  check('… and works with one', withCode.status === 200 && !!withCode.data.token, JSON.stringify(withCode.data));
+  check('… adding a mailbox while signed in needs no code', (await j('POST', '/api/connect', { ...manual, password: 'pw' }, token)).status === 200);
+  const off = await j('POST', '/api/security/2fa/disable', { code: en.data.recoveryCodes[0] }, token);
+  check('… and turns off with a recovery code', off.status === 200 && (await j('GET', '/api/security', null, token)).data?.twoFactor?.enabled === false);
   if (ev.notices.length) console.log('Notices:', ev.notices);
 } catch (e) {
   console.error(e);

@@ -45,7 +45,9 @@ Mboux writes the **directory** (`server/src/mailserver/directory.ts`), a small S
 | **Mboux Mail** on the sign-in page (or "Other Mail") | Sign in with `name@MAIL_DOMAIN`, or create an address there when `MAIL_SIGNUP=open`. Found automatically. Mboux connects straight to Dovecot and Postfix on the private network. Other apps use `MAIL_HOSTNAME`, IMAP 993 and SMTP 465 (both TLS). |
 | **Aliases** | Extra addresses at `MAIL_DOMAIN` that deliver to the mailbox and can be sent from. One switched off refuses mail. An alias someone else has is taken back out of the profile, with a notice. |
 | **Hide My Address** | Addresses at `MAIL_RELAY_DOMAIN` that deliver to the mailbox. Paused ones refuse mail. Like in the app, they need a plan other than Free. |
-| **Custom Email Domain** | Receives mail once its MX record points at `MAIL_HOSTNAME` (checked when the person presses *Check Records*). It gets its own DKIM key, and its addresses deliver to the mailbox. If DNS isn't right yet, the profile goes back to *Waiting for DNS records* with a notice saying what's wrong. |
+| **Custom Email Domain** | Receives mail once its MX record points at `MAIL_HOSTNAME` **and** a TXT record at `_mboux.<domain>` holds the person's own `mboux-verification=…` value, which proves the domain is theirs (checked when they press *Check Records*). Until then it is only *claimed*: several people may claim the same domain, and whoever proves it first gets it. It gets its own DKIM key, and its addresses deliver to the mailbox. If DNS isn't right yet, the profile goes back to *Waiting for DNS records* with a notice saying what's wrong. |
+| **App passwords** (account page, Mboux Mail accounts) | A separate password for each mail app or device (16 letters, shown once), checked by Dovecot for IMAP and for Postfix's SMTP sign-in. Each can be revoked on its own; changing the mailbox password revokes them all. Mboux itself signs in with an app password of its own, made afresh at each sign-in, so it never keeps the mailbox password. |
+| **Two-factor sign-in** (Security) | A code from an authenticator app (TOTP, RFC 6238), asked for when signing in to Mboux, plus 10 single-use recovery codes. While it's on, the mailbox password no longer works in other mail apps: they need an app password, so a stolen password alone gets nobody in. |
 | **Blocked senders, Rules, Forwarding, Auto-reply** | One Sieve script per mailbox (`server/src/mailserver/sieve.ts`), uploaded over ManageSieve whenever they change. It runs at delivery, so it works even when nobody has Mboux open. The auto-reply answers each sender at most once every 4 days, and never mailing lists or automatic mail (RFC 5230). |
 | **Move to Junk / Not Junk** | Teaches Rspamd's Bayes filter that a message is spam or not (Dovecot IMAPSieve, `dovecot/sieve/report-*.sieve`). Works the same from phones and other mail apps. |
 | **Storage** | A per-mailbox limit (`MAIL_QUOTA_MB`), enforced by Dovecot, and checked by Postfix before it accepts mail for a full mailbox. |
@@ -94,8 +96,9 @@ For `MAIL_DOMAIN` (and `MAIL_RELAY_DOMAIN`, if people use Hide My Address) that 
 
 Without SPF, DKIM, DMARC and matching reverse DNS, Gmail and Outlook will put your mail in spam or refuse it.
 
-A custom domain someone adds needs an **MX** record pointing at `MAIL_HOSTNAME`, plus the SPF and DKIM records for
-that domain (`GET /api/mailserver` lists them, with the domain's own DKIM key). The app's page shows MX hosts
+A custom domain someone adds needs an **MX** record pointing at `MAIL_HOSTNAME`, a **TXT** record at `_mboux.<domain>`
+with their verification value, plus the SPF and DKIM records for that domain (`GET /api/mailserver` lists them all,
+with the domain's own DKIM key). The app's page shows MX hosts
 `mx01.mail.MAIL_DOMAIN` and `mx02.mail.MAIL_DOMAIN`. Create those as names for your server too, or tell people to use
 `MAIL_HOSTNAME`: both count.
 
@@ -143,7 +146,9 @@ private ports, and Postfix's 10587 and 10025 only accept the Mboux and Dovecot c
 docker compose exec mboux npm run mail -- help
 ```
 
-`add`, `passwd`, `list`, `quota`, `disable`/`enable`, `remove`, `postmaster`, `domains`, `domain-remove` and `dns`.
+`add`, `passwd`, `list`, `quota`, `disable`/`enable`, `remove`, `postmaster`, `domains`, `domain-remove`, `dns`,
+`app-passwords` (names and dates, never the passwords), `revoke-app-passwords` (for a lost or stolen device) and
+`reset-2fa` (for someone who lost both their phone and their recovery codes).
 Passwords are stored as `SHA512-CRYPT` hashes, never in plain text. `MAIL_POSTMASTER` names the mailbox that
 receives `postmaster@`, `abuse@` and the other role addresses. Create that mailbox first.
 
@@ -180,8 +185,24 @@ Everything the app already uses works the same for hosted mailboxes. These were 
 | `GET /api/health` | Now also has `mail: { domain, relayDomain, hostname, signup }` when hosting is on |
 | `POST /api/signup` `{ email, password, name }` | Creates `email@MAIL_DOMAIN` (when `MAIL_SIGNUP=open`) and signs in, like `/api/connect` |
 | `GET /api/mailserver` | Storage used and allowed, the extra addresses, and the custom domain with its DNS records |
-| `POST /api/mailserver/password` `{ current, password }` | Changes the mailbox password |
-| `POST /api/mailserver/domain/check` | Checks the custom domain's DNS again now |
+| `POST /api/mailserver/password` `{ current, password }` | Changes the mailbox password, and revokes its app passwords (`revokedAppPasswords` says how many) |
+| `POST /api/mailserver/domain/check` | Checks the custom domain's DNS (MX and the `_mboux` TXT record) again now |
+| `POST /api/mailserver/app-passwords` `{ name, mailbox? }` | Makes an app password. The answer is the only time it is shown, with the IMAP and SMTP settings |
+| `DELETE /api/mailserver/app-passwords/:id` | Revokes one |
+
+Two-factor sign-in works for every account, hosted or not:
+
+| Route | Does |
+|---|---|
+| `GET /api/security` | `{ twoFactor: { enabled, recoveryCodesLeft } }` |
+| `POST /api/security/2fa/setup` | A new key for the authenticator app: `{ secret, uri }` (an `otpauth://` link) |
+| `POST /api/security/2fa/enable` `{ code }` | Turns it on with a code from the app, and returns 10 recovery codes |
+| `POST /api/security/2fa/disable` `{ code }` | Turns it off (a code from the app or a recovery code) |
+| `POST /api/security/recovery-codes` `{ code }` | Replaces the recovery codes |
+
+With it on, `POST /api/connect` and `POST /api/signin-code` answer `401 { needCode: true }` until the request also
+has `code` (`otp` for a sign-in code). After 10 wrong codes in 15 minutes, no code is taken for that account until
+the 15 minutes are up; a sign-in code from Google or Microsoft is dropped after 5 wrong ones.
 
 ## Backups
 
@@ -199,8 +220,9 @@ npm run test:mailserver   # builds and starts the whole stack in Docker (project
 
 The end-to-end test signs in and sends through Mboux. It checks DKIM and ARC signatures, spam refused and filed in
 Junk, a virus refused, no open relay, aliases, relays and a custom domain (and that an unverified one can't be used),
-every kind of filter, the auto-reply, sender checks, Junk teaching Rspamd, storage, password changes, and that mail is
-deferred while ClamAV is down. For TLS it runs Pebble, Let's Encrypt's test ACME server, in place of Let's Encrypt:
+every kind of filter, the auto-reply, sender checks, Junk teaching Rspamd, storage, password changes, app passwords
+over IMAP and SMTP (and revoking them), two-factor sign-in (the mailbox password refused in mail apps while it's on,
+codes used once, recovery codes), and that mail is deferred while ClamAV is down. For TLS it runs Pebble, Let's Encrypt's test ACME server, in place of Let's Encrypt:
 Caddy gets a certificate from it, Postfix and Dovecot switch to it, and the app is served over HTTPS. It also checks
 that Unbound answers.
 
@@ -211,6 +233,6 @@ request.
 
 - Plans aren't billed, so the plan in the profile is what the app says. It decides whether Hide My Address works,
   not the storage limit, which the admin sets.
-- A custom domain is checked only by its MX record. On a server where strangers can sign up, someone could
-  claim a domain whose owner hasn't added it yet. The admin can free it with `domain-remove`.
+- Recovery from a lost authenticator app *and* lost recovery codes is by the admin (`reset-2fa`), after checking
+  who is asking.
 - Folders the app empties after 7 or 30 days (Bin, Junk) are still emptied by the app, not by the server.

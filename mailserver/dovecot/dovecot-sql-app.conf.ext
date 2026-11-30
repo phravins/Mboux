@@ -1,0 +1,11 @@
+# App passwords (server/src/mailserver/directory.ts): only their SHA-256 is stored, so the query compares the
+# SHA-256 of what was typed; a row found means the password was right ("nopassword": nothing left to compare).
+# They are random (about 75 bits), so a plain fast hash is enough.
+driver = sqlite
+connect = /var/lib/mboux/directory/directory.db
+
+password_query = \
+  SELECT m.address AS user, NULL AS password, 'Y' AS nopassword \
+  FROM app_passwords a JOIN mailboxes m ON m.address = a.mailbox JOIN domains d ON d.name = m.domain \
+  WHERE a.mailbox = '%Lu' AND (a.hash = '%{sha256:password}' OR a.hash_plain = '%{sha256:password}') \
+    AND m.active = 1 AND d.active = 1

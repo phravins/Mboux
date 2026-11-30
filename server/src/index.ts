@@ -21,6 +21,7 @@ import { clientFolder } from './sync/worker';
 import { hosting } from './mailserver/config';
 import { HostedMail, addressFor } from './mailserver/hosted';
 import { DirectoryError } from './mailserver/directory';
+import { TwoFactor } from './security/twofactor';
 import { ACTION_TYPES, messagesIn, type Action } from '../../src/mail/reducer';
 import type { Provider } from '../../src/mail/types';
 
@@ -43,6 +44,12 @@ svc.outbox = outbox;
 const hostCfg = hosting();
 const hosted = hostCfg ? new HostedMail(hostCfg, store, cache) : null;
 svc.hosted = hosted;
+/* Two-factor sign-in (authenticator codes), for every Mboux user who turns it on. */
+const twoFactor = new TwoFactor(db);
+if (hosted) {
+  hosted.twoFactorOf = (userId) => twoFactor.enabled(userId);
+  hosted.migrateSecrets(); // before any worker connects
+}
 if (hosted) console.log(`Hosting mail for @${hostCfg!.domain} (relay addresses @${hostCfg!.relayDomain}) on ${hostCfg!.hostname}`);
 
 /* ---------- rate limits (token buckets per address) ---------- */
@@ -91,7 +98,7 @@ function redirect(res: http.ServerResponse, to: string) {
 }
 
 /* One-time codes handed to the browser after an OAuth sign-in, swapped for a session token. */
-const signinCodes = new Map<string, { userId: string; at: number }>();
+const signinCodes = new Map<string, { userId: string; at: number; tries: number }>();
 setInterval(() => {
   const old = Date.now() - 5 * 60_000;
   for (const [k, v] of signinCodes) if (v.at < old) signinCodes.delete(k);
@@ -130,6 +137,14 @@ function saveAccount(o: {
   const account = store.addAccount(userId, { email: o.email, name: o.name, provider: o.provider, config: o.config, secret: o.secret });
   svc.startAccount(account.id);
   return { userId, account, isNew: true };
+}
+
+/* Signing in to a user with two-factor sign-in on needs a code from their authenticator app (or a recovery code). */
+function requireSecondFactor(userId: string, code: unknown) {
+  if (!twoFactor.enabled(userId)) return;
+  const c = String(code ?? '').trim();
+  if (!c) throw new HttpError(401, 'Enter the code from your authenticator app.', { needCode: true });
+  if (!twoFactor.check(userId, c)) throw new HttpError(401, "That code isn't right. Use the newest one, or a recovery code.", { needCode: true });
 }
 
 function afterAccountChange(userId: string, fromClient = '') {
@@ -208,7 +223,8 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new HttpError(400, 'Enter a valid email address.');
       if (!password) throw new HttpError(400, 'Enter the password for this account.');
       let config: AccountConfig;
-      if (isHosted(email)) {
+      const hostedBox = isHosted(email);
+      if (hostedBox) {
         // A mailbox on this server: always connected directly, whatever settings were typed in.
         config = hosted!.accountConfig(email);
       } else if (b.imap && b.smtp) {
@@ -220,16 +236,36 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
         if (!d.config) throw new HttpError(422, "Couldn't find the mail servers for this address. Enter them manually.");
         config = { ...d.config, auth: 'password' };
       }
-      // Google and Microsoft accounts can still use an app password if their admin allows it.
-      try {
-        await verifyImap(config.imap, { password });
-        await verifySmtp(config.smtp, { password });
-      } catch (e) {
-        throw new HttpError(e instanceof AuthProblem ? 401 : 502, (e as Error).message);
+      if (hostedBox) {
+        // Checked against the directory: with two-factor sign-in on, Dovecot no longer takes this password from apps.
+        if (!hosted!.dir.checkPassword(email, password)) throw new HttpError(401, "That email address and password don't match.");
+      } else {
+        // Google and Microsoft accounts can still use an app password if their admin allows it.
+        try {
+          await verifyImap(config.imap, { password });
+          await verifySmtp(config.smtp, { password });
+        } catch (e) {
+          throw new HttpError(e instanceof AuthProblem ? 401 : 502, (e as Error).message);
+        }
       }
       const current = optionalUser(req, url);
+      // Signing in (rather than adding a mailbox while signed in) needs the person's second factor, if they use one.
+      if (!current) {
+        const existing = store.accountByEmail(email);
+        if (existing) requireSecondFactor(existing.userId, b.code);
+      }
+      let secret = { password };
+      if (hostedBox) {
+        // Mboux connects with an app password of its own, never the mailbox password.
+        secret = { password: hosted!.connectSecret(email) };
+        try {
+          await verifyImap(config.imap, secret);
+        } catch (e) {
+          throw new HttpError(502, `The mail server isn't ready: ${(e as Error).message}`);
+        }
+      }
       const name = String(b.name || '').trim().slice(0, 80) || (config.hosted && hosted!.dir.mailbox(email)?.name) || email.split('@')[0];
-      const r = saveAccount({ currentUser: current, email, name, provider, config, secret: { password } });
+      const r = saveAccount({ currentUser: current, email, name, provider, config, secret });
       afterAccountChange(r.userId);
       if (current) return send(req, res, 200, { account: summary(r.account) });
       const token = store.createSession(r.userId, String(req.headers['user-agent'] ?? ''));
@@ -253,14 +289,15 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
         throw e;
       }
       const config = h.accountConfig(email);
+      const appPassword = h.connectSecret(email); // what Mboux signs in with (see connectSecret)
       try {
-        await verifyImap(config.imap, { password }); // the first sign-in also creates the mailbox's folders
+        await verifyImap(config.imap, { password: appPassword }); // the first sign-in also creates the mailbox's folders
       } catch (e) {
         h.dir.deleteMailbox(email);
         throw new HttpError(502, `The mail server isn't ready: ${(e as Error).message}`);
       }
       const current = optionalUser(req, url);
-      const r = saveAccount({ currentUser: current, email, name, provider: 'other', config, secret: { password } });
+      const r = saveAccount({ currentUser: current, email, name, provider: 'other', config, secret: { password: appPassword } });
       afterAccountChange(r.userId);
       if (current) return send(req, res, 200, { account: summary(r.account) });
       const token = store.createSession(r.userId, String(req.headers['user-agent'] ?? ''));
@@ -287,10 +324,69 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
         if (e instanceof DirectoryError) throw new HttpError(400, e.message);
         throw e;
       }
-      store.updateAccount(a.id, { secret: { ...store.secret(a.id), password: String(b.password) } });
-      store.setStatus(a.id, 'connecting', null);
-      svc.startAccount(a.id);
+      // Like the big providers: a new password also ends every app password (in case the old one leaked). Mboux's own
+      // connection uses an app password of its own, which stays.
+      const revoked = h.dir.revokeAppPasswords(a.email, 'app');
+      return send(req, res, 200, { ok: true, revokedAppPasswords: revoked });
+    }
+
+    /* ---------- app passwords, for mail apps on phones and computers ---------- */
+    case 'POST /api/mailserver/app-passwords': {
+      const userId = requireUser(req, url);
+      const h = requireHosting();
+      const b = await readBody(req);
+      const a = b.account ? ownAccount(userId, String(b.account)) : h.hostedAccounts(userId)[0];
+      if (!a || !a.config.hosted) throw new HttpError(404, 'That account is not a mailbox on this server.');
+      try {
+        const p = h.dir.createAppPassword(a.email, String(b.name ?? ''));
+        return send(req, res, 200, { id: p.id, name: p.name, created: p.created, password: p.password, user: a.email, imap: h.cfg.publicImap, smtp: h.cfg.publicSmtp });
+      } catch (e) {
+        if (e instanceof DirectoryError) throw new HttpError(400, e.message);
+        throw e;
+      }
+    }
+
+    /* ---------- two-factor sign-in ---------- */
+    case 'GET /api/security': {
+      const userId = requireUser(req, url);
+      return send(req, res, 200, { twoFactor: twoFactor.status(userId) });
+    }
+
+    case 'POST /api/security/2fa/setup': {
+      const userId = requireUser(req, url);
+      if (twoFactor.enabled(userId)) throw new HttpError(409, 'Two-factor sign-in is already on.');
+      return send(req, res, 200, twoFactor.begin(userId, me(userId).email));
+    }
+
+    case 'POST /api/security/2fa/enable': {
+      const userId = requireUser(req, url);
+      if (!allowSignIn(clientIp(req))) throw new HttpError(429, 'Too many attempts. Wait a minute and try again.');
+      const b = await readBody(req);
+      const codes = twoFactor.confirm(userId, String(b.code ?? ''));
+      if (!codes) throw new HttpError(400, "That code isn't right. Check the app shows Mboux Mail, and use the newest code.");
+      hosted?.setMfa(userId, true);
+      return send(req, res, 200, { recoveryCodes: codes });
+    }
+
+    case 'POST /api/security/2fa/disable': {
+      const userId = requireUser(req, url);
+      if (!allowSignIn(clientIp(req))) throw new HttpError(429, 'Too many attempts. Wait a minute and try again.');
+      const b = await readBody(req);
+      if (twoFactor.enabled(userId)) {
+        if (!twoFactor.check(userId, String(b.code ?? ''))) throw new HttpError(401, "That code isn't right. Use the newest one, or a recovery code.", { needCode: true });
+        twoFactor.disable(userId);
+      }
+      hosted?.setMfa(userId, false);
       return send(req, res, 200, { ok: true });
+    }
+
+    case 'POST /api/security/recovery-codes': {
+      const userId = requireUser(req, url);
+      if (!allowSignIn(clientIp(req))) throw new HttpError(429, 'Too many attempts. Wait a minute and try again.');
+      const b = await readBody(req);
+      if (!twoFactor.enabled(userId)) throw new HttpError(409, 'Turn on two-factor sign-in first.');
+      if (!twoFactor.check(userId, String(b.code ?? ''))) throw new HttpError(401, "That code isn't right. Use the newest one, or a recovery code.", { needCode: true });
+      return send(req, res, 200, { recoveryCodes: twoFactor.newRecoveryCodes(userId) });
     }
 
     case 'POST /api/mailserver/domain/check': {
@@ -313,16 +409,30 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
         }
       }
       if (!d) throw new HttpError(404, 'Add a custom domain first.');
-      const r = await h.checkDomain(d.name);
+      const r = await h.checkDomain(d.name, a.email);
       // The app saves the result in the profile; the next sync then puts the domain's addresses in place.
-      return send(req, res, 200, { name: d.name, active: r.ok, ...(r.ok ? {} : { problem: r.why }), records: h.records(d.name) });
+      return send(req, res, 200, { name: d.name, active: r.ok, ...(r.ok ? {} : { problem: r.why }), records: h.records(d.name, a.email) });
     }
 
     case 'POST /api/signin-code': {
       const b = await readBody(req);
-      const c = signinCodes.get(String(b.code ?? ''));
-      signinCodes.delete(String(b.code ?? ''));
-      if (!c || Date.now() - c.at > 5 * 60_000) throw new HttpError(401, 'That sign-in link has expired. Please sign in again.');
+      const key = String(b.code ?? '');
+      const c = signinCodes.get(key);
+      if (!c || Date.now() - c.at > 5 * 60_000) {
+        signinCodes.delete(key);
+        throw new HttpError(401, 'That sign-in link has expired. Please sign in again.');
+      }
+      // Back from Google or Microsoft: still needs the second factor, if the person uses one. A few tries, then it's gone.
+      if (twoFactor.enabled(c.userId)) {
+        if (!allowSignIn(clientIp(req))) throw new HttpError(429, 'Too many attempts. Wait a minute and try again.');
+        try {
+          requireSecondFactor(c.userId, b.otp);
+        } catch (e) {
+          if (b.otp && ++c.tries >= 5) signinCodes.delete(key);
+          throw e;
+        }
+      }
+      signinCodes.delete(key);
       const token = store.createSession(c.userId, String(req.headers['user-agent'] ?? ''));
       return send(req, res, 200, { token, me: me(c.userId) });
     }
@@ -483,7 +593,12 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     const b = await readBody(req);
     const patch: { name?: string; config?: AccountConfig; secret?: { password?: string; refreshToken?: string } } = {};
     if (typeof b.name === 'string' && b.name.trim()) patch.name = b.name.trim().slice(0, 80);
-    if (a.config.auth === 'password' && (b.password || b.imap || b.smtp)) {
+    if (a.config.hosted && hosted && b.password) {
+      // A hosted mailbox: its password is checked here, and Mboux gets a new app password of its own to connect with.
+      if (!hosted.dir.checkPassword(a.email, String(b.password))) throw new HttpError(401, "That isn't this mailbox's password.");
+      patch.config = a.config;
+      patch.secret = { ...store.secret(a.id), password: hosted.connectSecret(a.email) };
+    } else if (a.config.auth === 'password' && (b.password || b.imap || b.smtp)) {
       // A hosted mailbox's servers are this server's own; only its password can be given again.
       const config: AccountConfig = a.config.hosted
         ? a.config
@@ -517,6 +632,15 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     const userId = requireUser(req, url);
     const a = ownAccount(userId, parts[3]);
     svc.startAccount(a.id);
+    return send(req, res, 200, { ok: true });
+  }
+
+  // DELETE /api/mailserver/app-passwords/:id — revoke one: the mail app using it is signed out at once.
+  if (req.method === 'DELETE' && parts[2] === 'mailserver' && parts[3] === 'app-passwords' && parts.length === 5) {
+    const userId = requireUser(req, url);
+    const h = requireHosting();
+    const done = h.hostedAccounts(userId).some((a) => h.dir.revokeAppPassword(a.email, parts[4]));
+    if (!done) throw new HttpError(404, 'That app password is already gone.');
     return send(req, res, 200, { ok: true });
   }
 
@@ -572,7 +696,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       afterAccountChange(r.userId);
       if (pending.userId) return redirect(res, '/#account-added');
       const code = crypto.randomBytes(24).toString('base64url');
-      signinCodes.set(code, { userId: r.userId, at: Date.now() });
+      signinCodes.set(code, { userId: r.userId, at: Date.now(), tries: 0 });
       return redirect(res, `/#signin=${code}`);
     } catch (e) {
       const msg = e instanceof HttpError ? e.message : (e as Error).message || 'Sign-in failed.';
@@ -643,7 +767,7 @@ const server = http.createServer(async (req, res) => {
     if (status === 500) console.error(err);
     // Errors from the mail server (not our bugs) are worth showing as they are.
     const message = known ? err.message : (err as Error)?.message && !(err instanceof TypeError) ? (err as Error).message : 'Something went wrong.';
-    if (!res.headersSent) send(req, res, known ? status : 502, { error: message });
+    if (!res.headersSent) send(req, res, known ? status : 502, { error: message, ...(known && err.extra ? err.extra : {}) });
     else res.end();
   }
 });

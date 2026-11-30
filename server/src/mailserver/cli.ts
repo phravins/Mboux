@@ -5,6 +5,9 @@ import crypto from 'node:crypto';
 import { hosting } from './config';
 import { openDirectory, dnsRecords } from './hosted';
 import { DirectoryError } from './directory';
+import path from 'node:path';
+import { DB } from '../db';
+import { TwoFactor } from '../security/twofactor';
 
 const USAGE = `Mboux Mail server admin
 
@@ -17,9 +20,13 @@ const USAGE = `Mboux Mail server admin
   remove <address>                         Take the mailbox and its addresses out of the directory.
                                            Its stored mail stays in the vmail volume.
   postmaster <address>                     Send postmaster@, abuse@ and the other role addresses there.
-  domains                                  The domains this server receives mail for.
-  domain-remove <domain>                   Free a custom domain (for example one claimed but never set up),
-                                           with its addresses. Its owner can add it again.
+  domains                                  The domains this server receives mail for, and custom domains
+                                           people have added but not proved yet.
+  domain-remove <domain>                   Free a custom domain, whoever has or claims it, with its addresses.
+  app-passwords <address>                  The mailbox's app passwords (names and dates; never the passwords).
+  revoke-app-passwords <address>           Revoke all of them, for a lost or stolen device.
+  reset-2fa <address>                      Turn off two-factor sign-in for whoever signs in with this mailbox
+                                           (when they lost both their phone and their recovery codes).
   dns [domain]                             The DNS records to publish (the server's own domains by default).
 `;
 
@@ -82,7 +89,8 @@ async function main() {
         const all = dir.mailboxes();
         if (!all.length) console.log(`No mailboxes yet. Create one with: add you@${cfg.domain}`);
         for (const m of all) {
-          console.log(`${m.address}${m.active ? '' : '  (disabled)'}  ${m.name ? `"${m.name}"  ` : ''}${mb(m.quota)}`);
+          const apps = dir.appPasswords(m.address, 'app').length;
+          console.log(`${m.address}${m.active ? '' : '  (disabled)'}  ${m.name ? `"${m.name}"  ` : ''}${mb(m.quota)}${m.mfa ? '  two-factor' : ''}${apps ? `  ${apps} app password${apps > 1 ? 's' : ''}` : ''}`);
           for (const a of dir.aliasesOf(m.address)) console.log(`    ${a.kind.padEnd(6)} ${a.address}${a.active ? '' : '  (paused)'}`);
         }
         break;
@@ -119,15 +127,46 @@ async function main() {
         break;
       }
       case 'domains':
-        for (const d of dir.domains()) console.log(`${d.name.padEnd(40)} ${d.kind.padEnd(8)} ${d.active ? 'receiving mail' : 'waiting for DNS'}${d.owner ? `  (${d.owner})` : ''}`);
+        for (const d of dir.domains()) console.log(`${d.name.padEnd(40)} ${d.kind.padEnd(8)} receiving mail${d.owner ? `  (${d.owner})` : ''}`);
+        for (const c of dir.claims()) console.log(`${c.name.padEnd(40)} claimed  waiting for DNS  (${c.owner})`);
         break;
+      case 'app-passwords': {
+        const address = full(pos[0]);
+        if (!dir.mailbox(address)) fail(`There is no mailbox ${address}.`);
+        const all = dir.appPasswords(address);
+        if (!all.length) console.log(`${address} has no app passwords.`);
+        for (const a of all) console.log(`${a.name.padEnd(30)} ${a.kind === 'mboux' ? '(Mboux itself)'.padEnd(16) : ''.padEnd(16)} made ${new Date(a.created).toISOString().slice(0, 10)}`);
+        break;
+      }
+      case 'revoke-app-passwords': {
+        const address = full(pos[0]);
+        if (!dir.mailbox(address)) fail(`There is no mailbox ${address}.`);
+        const n = dir.revokeAppPasswords(address, 'app');
+        console.log(`Revoked ${n} app password${n === 1 ? '' : 's'} of ${address}. (Mboux's own connection keeps working.)`);
+        break;
+      }
+      case 'reset-2fa': {
+        const address = full(pos[0]);
+        const db = new DB(process.env.DATA_DIR || path.join(__dirname, '../../../../server/data'));
+        try {
+          const acc = db.get<{ user_id: string }>('SELECT user_id FROM accounts WHERE email = ?', address);
+          if (!acc) fail(`Nobody signs in to Mboux with ${address}.`);
+          new TwoFactor(db).disable(acc.user_id);
+          for (const a of db.all<{ email: string }>('SELECT email FROM accounts WHERE user_id = ?', acc.user_id)) if (dir.mailbox(a.email)) dir.setMfa(a.email, false);
+          console.log(`Two-factor sign-in is off for whoever signs in with ${address}. They can turn it on again in their account settings.`);
+        } finally {
+          db.close();
+        }
+        break;
+      }
       case 'domain-remove': {
         const name = String(pos[0] || '').toLowerCase();
         const d = name ? dir.domain(name) : null;
-        if (!d) fail(`${name || '(none given)'} isn't a domain of this server.`);
-        if (d.kind !== 'custom') fail(`${name} is one of the server's own domains (MAIL_DOMAIN / MAIL_RELAY_DOMAIN).`);
-        dir.releaseDomains(d.owner!, undefined, name);
-        console.log(`Removed ${name}${d.owner ? ` (it belonged to ${d.owner})` : ''}.`);
+        const claimedBy = dir.claims().filter((c) => c.name === name).map((c) => c.owner);
+        if (!d && !claimedBy.length) fail(`${name || '(none given)'} isn't a domain of this server, nor claimed by anyone.`);
+        if (d && d.kind !== 'custom') fail(`${name} is one of the server's own domains (MAIL_DOMAIN / MAIL_RELAY_DOMAIN).`);
+        dir.removeDomain(name);
+        console.log(`Removed ${name}${d?.owner ? ` (it belonged to ${d.owner})` : ''}${claimedBy.length ? ` (claimed by ${claimedBy.join(', ')})` : ''}.`);
         break;
       }
       case 'dns': {
