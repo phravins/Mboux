@@ -69,7 +69,9 @@ const inFolder = (user, folder, q = {}) =>
     if (!lock) return [];
     try {
       const out = [];
-      for await (const m of c.fetch(q.all ? '1:*' : { all: true }, { envelope: true, flags: true, uid: true, source: !!q.source })) out.push(m);
+      // A flag change made by Mboux's own session can arrive here as an unsolicited "* n FETCH (FLAGS …)", which
+      // imapflow hands out with the results; only whole messages count.
+      for await (const m of c.fetch(q.all ? '1:*' : { all: true }, { envelope: true, flags: true, uid: true, source: !!q.source })) if (m.envelope) out.push(m);
       return out;
     } catch {
       return [];

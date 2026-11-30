@@ -1,0 +1,4 @@
+# Extra addresses (aliases, Hide My Address relays, custom-domain addresses, postmaster@…) → the mailbox they
+# deliver to. A paused relay address isn't listed, so mail to it is refused.
+dbpath = /var/lib/mboux/directory/directory.db
+query = SELECT a.mailbox FROM aliases a JOIN mailboxes m ON m.address = a.mailbox JOIN domains d ON d.name = substr(a.address, instr(a.address, '@') + 1) WHERE a.address = '%s' AND a.active = 1 AND m.active = 1 AND d.active = 1

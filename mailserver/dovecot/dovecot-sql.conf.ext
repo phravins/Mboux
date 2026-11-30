@@ -1,0 +1,18 @@
+# Mboux's mail directory (server/src/mailserver/directory.ts). Mboux writes it; Dovecot only reads.
+driver = sqlite
+connect = /var/lib/mboux/directory/directory.db
+default_pass_scheme = SHA512-CRYPT
+
+password_query = \
+  SELECT m.address AS user, m.password AS password \
+  FROM mailboxes m JOIN domains d ON d.name = m.domain \
+  WHERE m.address = '%Lu' AND m.active = 1 AND d.active = 1
+
+# The storage limit is in bytes; 0 means none.
+user_query = \
+  SELECT '/var/vmail/' || m.domain || '/' || m.local AS home, 5000 AS uid, 5000 AS gid, \
+    CASE WHEN m.quota > 0 THEN '*:bytes=' || m.quota ELSE '*:ignore' END AS quota_rule \
+  FROM mailboxes m JOIN domains d ON d.name = m.domain \
+  WHERE m.address = '%Lu' AND m.active = 1 AND d.active = 1
+
+iterate_query = SELECT address AS user FROM mailboxes WHERE active = 1

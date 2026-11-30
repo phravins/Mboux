@@ -1,0 +1,86 @@
+# Postfix for Mboux Mail: receives mail for the domains in Mboux's directory, hands it to Dovecot over LMTP, and
+# sends mail for people who sign in. Every message passes through Rspamd (spam, viruses via ClamAV, DKIM).
+# The entrypoint sets myhostname/mydomain from MAIL_HOSTNAME/MAIL_DOMAIN.
+compatibility_level = 3.6
+myhostname = mail.mboux.example
+mydomain = mboux.example
+myorigin = $myhostname
+mydestination = localhost
+mynetworks = 127.0.0.0/8 [::1]/128
+inet_interfaces = all
+inet_protocols = ipv4
+smtpd_banner = $myhostname ESMTP
+biff = no
+append_dot_mydomain = no
+readme_directory = no
+smtputf8_enable = yes
+recipient_delimiter = +
+message_size_limit = 52428800
+mailbox_size_limit = 0
+# No local mailboxes or /etc/aliases: all mail is virtual.
+alias_maps =
+alias_database =
+local_recipient_maps =
+
+# Logs to the container's output (postfix start-fg).
+maillog_file = /dev/stdout
+
+# ---------- who has mail here: Mboux's directory (see sqlite/*.cf) ----------
+virtual_mailbox_domains = proxy:sqlite:/etc/postfix/sqlite/domains.cf
+virtual_mailbox_maps = proxy:sqlite:/etc/postfix/sqlite/mailboxes.cf
+virtual_alias_maps = proxy:sqlite:/etc/postfix/sqlite/aliases.cf
+# Which login may send as which address: a mailbox, its aliases, relay addresses and custom-domain addresses.
+smtpd_sender_login_maps = proxy:sqlite:/etc/postfix/sqlite/senders.cf
+virtual_transport = lmtp:inet:dovecot:24
+
+# ---------- TLS ----------
+smtpd_tls_cert_file = /etc/mboux/tls/fullchain.pem
+smtpd_tls_key_file = /etc/mboux/tls/privkey.pem
+smtpd_tls_security_level = may
+smtpd_tls_auth_only = yes
+smtpd_tls_loglevel = 1
+smtpd_tls_received_header = yes
+smtpd_tls_protocols = >=TLSv1.2
+smtpd_tls_mandatory_protocols = >=TLSv1.2
+smtpd_tls_session_cache_database = btree:${data_directory}/smtpd_scache
+smtp_tls_security_level = may
+smtp_tls_loglevel = 1
+smtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt
+smtp_tls_session_cache_database = btree:${data_directory}/smtp_scache
+
+# ---------- signing in: Dovecot checks passwords ----------
+smtpd_sasl_type = dovecot
+smtpd_sasl_path = inet:dovecot:12345
+smtpd_sasl_auth_enable = no
+smtpd_sasl_security_options = noanonymous
+smtpd_sasl_tls_security_options = noanonymous
+smtpd_sasl_authenticated_header = no
+
+# ---------- incoming mail (port 25) ----------
+smtpd_helo_required = yes
+disable_vrfy_command = yes
+strict_rfc821_envelopes = yes
+smtpd_delay_reject = yes
+smtpd_helo_restrictions = permit_mynetworks, reject_invalid_helo_hostname, reject_non_fqdn_helo_hostname
+smtpd_sender_restrictions = permit_mynetworks, reject_non_fqdn_sender, reject_unknown_sender_domain
+smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination
+# The quota check asks Dovecot whether the mailbox has room, so a full mailbox is refused here, not bounced later.
+smtpd_recipient_restrictions = reject_non_fqdn_recipient, reject_unknown_recipient_domain, reject_unlisted_recipient, check_policy_service inet:dovecot:12340
+smtpd_data_restrictions = reject_unauth_pipelining
+smtpd_client_connection_rate_limit = 60
+smtpd_error_sleep_time = 1s
+smtpd_soft_error_limit = 10
+smtpd_hard_error_limit = 20
+
+# ---------- Rspamd: spam and virus checks, DKIM signing ----------
+smtpd_milters = inet:rspamd:11332
+non_smtpd_milters = $smtpd_milters
+milter_protocol = 6
+milter_mail_macros = i {mail_addr} {client_addr} {client_name} {auth_authen}
+# If Rspamd can't be asked, senders are told to try again later: nothing gets in unchecked.
+milter_default_action = tempfail
+
+# ---------- outgoing ----------
+smtp_helo_name = $myhostname
+bounce_queue_lifetime = 2d
+maximal_queue_lifetime = 5d

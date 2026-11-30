@@ -1,0 +1,170 @@
+# Mboux Mail with its own mail server.
+#
+#   mboux    the web app and API (port 8787; put it behind HTTPS)
+#   postfix  SMTP: receives mail on 25, sends for people on 465 and 587
+#   dovecot  IMAP on 993, stores the mailboxes, runs Sieve filters
+#   rspamd   spam filtering, DKIM signing, asks ClamAV about viruses
+#   clamav   virus scanner
+#   redis    Rspamd's statistics
+#
+# Copy .env.example to .env and set at least MAIL_DOMAIN, MAIL_HOSTNAME, PUBLIC_URL and MBOUX_SECRET, then:
+#   docker compose up -d --build
+#   docker compose exec mboux npm run mail -- add you@your-domain
+# See mailserver/README.md for DNS records, certificates and ports.
+name: mboux
+
+x-mail: &mail
+  MAIL_DOMAIN: ${MAIL_DOMAIN:-mboux.example}
+  MAIL_HOSTNAME: ${MAIL_HOSTNAME:-mail.mboux.example}
+  MAIL_DKIM_SELECTOR: ${MAIL_DKIM_SELECTOR:-sig1}
+  MAIL_DNS_CHECKS: ${MAIL_DNS_CHECKS:-yes}
+  MBOUX_IP: ${MBOUX_IP:-172.31.25.10}
+  DOVECOT_IP: ${DOVECOT_IP:-172.31.25.30}
+
+services:
+  mboux:
+    build: .
+    restart: unless-stopped
+    environment:
+      <<: *mail
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8787}
+      MBOUX_SECRET: ${MBOUX_SECRET:-}
+      MAIL_SIGNUP: ${MAIL_SIGNUP:-closed}
+      MAIL_QUOTA_MB: ${MAIL_QUOTA_MB:-5120}
+      MAIL_POSTMASTER: ${MAIL_POSTMASTER:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      MS_CLIENT_ID: ${MS_CLIENT_ID:-}
+      MS_CLIENT_SECRET: ${MS_CLIENT_SECRET:-}
+      IMAP_DEBUG: ${IMAP_DEBUG:-}
+    ports:
+      - "${MBOUX_HTTP_PORT:-8787}:8787"
+    volumes:
+      - mboux-data:/data
+      - directory:/var/lib/mboux/directory
+      - dkim:/var/lib/mboux/dkim
+    networks:
+      mail:
+        ipv4_address: ${MBOUX_IP:-172.31.25.10}
+
+  postfix:
+    build:
+      context: ./mailserver
+      dockerfile: postfix/Dockerfile
+    restart: unless-stopped
+    hostname: ${MAIL_HOSTNAME:-mail.mboux.example}
+    environment:
+      <<: *mail
+      POSTFIX_RELAYHOST: ${POSTFIX_RELAYHOST:-}
+    ports:
+      - "${SMTP_PORT:-25}:25"
+      - "${SUBMISSIONS_PORT:-465}:465"
+      - "${SUBMISSION_PORT:-587}:587"
+    volumes:
+      - directory:/var/lib/mboux/directory:ro
+      - tls:/etc/mboux/tls
+      - postfix-queue:/var/spool/postfix
+    # Postfix starts once Rspamd and Dovecot answer, so the first messages aren't turned away while they load.
+    depends_on:
+      mboux:
+        condition: service_started
+      dovecot:
+        condition: service_healthy
+      rspamd:
+        condition: service_healthy
+    networks:
+      mail:
+        ipv4_address: ${POSTFIX_IP:-172.31.25.20}
+
+  dovecot:
+    build:
+      context: ./mailserver
+      dockerfile: dovecot/Dockerfile
+    restart: unless-stopped
+    hostname: ${MAIL_HOSTNAME:-mail.mboux.example}
+    environment:
+      <<: *mail
+      RSPAMD_URL: http://rspamd:11334
+    ports:
+      - "${IMAPS_PORT:-993}:993"
+    volumes:
+      - directory:/var/lib/mboux/directory:ro
+      - tls:/etc/mboux/tls
+      - vmail:/var/vmail
+    depends_on: [mboux]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/24"]
+      interval: 10s
+      start_period: 5m
+      start_interval: 2s
+    networks:
+      mail:
+        ipv4_address: ${DOVECOT_IP:-172.31.25.30}
+
+  rspamd:
+    build:
+      context: ./mailserver
+      dockerfile: rspamd/Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *mail
+      RSPAMD_PASSWORD: ${RSPAMD_PASSWORD:-}
+      RSPAMD_DNS: ${RSPAMD_DNS:-}
+    volumes:
+      - rspamd-data:/var/lib/rspamd
+      - dkim:/var/lib/mboux/dkim:ro
+    depends_on: [redis, clamav]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/11332"]
+      interval: 10s
+      start_period: 2m
+      start_interval: 2s
+    networks:
+      mail:
+        ipv4_address: ${RSPAMD_IP:-172.31.25.40}
+
+  clamav:
+    build:
+      context: ./mailserver
+      dockerfile: clamav/Dockerfile
+    restart: unless-stopped
+    environment:
+      CLAMAV_TEST_SIGNATURES: ${CLAMAV_TEST_SIGNATURES:-}
+    volumes:
+      - clamav-db:/var/lib/clamav
+    # Healthy once the signatures are loaded (the first download can take several minutes).
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3310"]
+      interval: 15s
+      start_period: 30m
+      start_interval: 5s
+    networks:
+      mail:
+        ipv4_address: ${CLAMAV_IP:-172.31.25.50}
+
+  redis:
+    image: redis:7.4.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "300", "10", "--appendonly", "no"]
+    volumes:
+      - redis-data:/data
+    networks:
+      mail:
+        ipv4_address: ${REDIS_IP:-172.31.25.60}
+
+networks:
+  mail:
+    ipam:
+      config:
+        - subnet: ${MAIL_SUBNET:-172.31.25.0/24}
+
+volumes:
+  mboux-data:
+  directory:
+  dkim:
+  tls:
+  vmail:
+  postfix-queue:
+  rspamd-data:
+  clamav-db:
+  redis-data:

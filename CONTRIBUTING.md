@@ -31,7 +31,7 @@ Thanks for wanting to help with Mboux! Bug reports, ideas, documentation fixes a
 
 You need:
 
-- **Node.js 22.5 or newer** (for the built-in `node:sqlite`)
+- **Node.js 22.13 or newer** (for the built-in `node:sqlite`)
 - **npm**
 - **Docker**, to run the local test mail server and the end-to-end tests
 
@@ -95,11 +95,16 @@ Mboux/
 │  │  ├─ sync/             Per-account IMAP worker (IDLE, polling) and MIME parsing
 │  │  ├─ mail/             Applies UI actions over IMAP and keeps the cache
 │  │  ├─ send/             Builds MIME messages and runs the SMTP outbox
+│  │  ├─ mailserver/       Hosting mail: the directory Postfix and Dovecot read, password hashes, Sieve
+│  │  │                    filters, ManageSieve, DKIM keys, and the admin command (cli.ts)
 │  │  ├─ db.ts             SQLite schema and queries
 │  │  └─ vault.ts          Encryption for saved passwords and tokens
 │  └─ test/
 │     ├─ unit.mjs          Unit tests (node --test)
-│     └─ smoke.mjs         End-to-end test against GreenMail
+│     ├─ smoke.mjs         End-to-end test against GreenMail
+│     └─ mailserver.mjs    End-to-end test of the hosted mail server (mailserver.env)
+├─ mailserver/             Docker images and configs: Postfix, Dovecot, Rspamd, ClamAV (see its README)
+├─ compose.yaml            The app and its mail server, together
 └─ docs/                   Logo and README screenshots
 ```
 

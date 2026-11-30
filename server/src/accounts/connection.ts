@@ -47,6 +47,9 @@ export function explain(e: unknown, what: 'incoming' | 'outgoing', host: string)
   const err = e as { code?: string; message?: string; authenticationFailed?: boolean; responseCode?: number; responseText?: string; response?: string };
   const msg = String(err?.responseText || err?.response || err?.message || '');
   const label = what === 'incoming' ? 'incoming mail server' : 'outgoing mail server';
+  // A 4xx SMTP reply is temporary (the server is busy or starting up), even during sign-in: not a wrong password.
+  if (err?.responseCode && err.responseCode >= 400 && err.responseCode < 500)
+    return new Error(`The ${label} "${host}" is busy right now (${msg.slice(0, 140)}). Try again in a minute.`);
   if (err?.authenticationFailed || err?.code === 'EAUTH' || /auth|credential|password|login|invalid user/i.test(msg))
     return new AuthProblem(
       `The ${label} didn't accept that email address and password. ` +

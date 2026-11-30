@@ -9,7 +9,9 @@
     "build:server": "tsc -p server",
     "start": "node --disable-warning=ExperimentalWarning server/dist/server/src/index.js",
     "test:unit": "tsc -p server && node --test server/test/unit.mjs",
-    "test:server": "node --disable-warning=ExperimentalWarning server/test/smoke.mjs"
+    "test:server": "node --disable-warning=ExperimentalWarning server/test/smoke.mjs",
+    "test:mailserver": "node --disable-warning=ExperimentalWarning server/test/mailserver.mjs",
+    "mail": "node --disable-warning=ExperimentalWarning server/dist/server/src/mailserver/cli.js"
   },
   "dependencies": {
     "@fontsource/inter": "^5.0.20",

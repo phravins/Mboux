@@ -17,6 +17,8 @@ export interface AccountConfig {
   auth: 'password' | 'oauth';
   /* The SMTP server files a copy in Sent by itself, so Mboux must not add a second one. */
   savesSentCopy: boolean;
+  /* A mailbox on the mail server Mboux runs itself (mailserver/): its filters run there, as Sieve. */
+  hosted?: boolean;
 }
 
 export interface Preset {

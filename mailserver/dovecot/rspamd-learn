@@ -1,0 +1,17 @@
+#!/bin/sh
+# Called by report-spam.sieve / report-ham.sieve with "spam" or "ham"; the message is on standard input.
+# Rspamd's controller lets the Dovecot container in without a password (secure_ip in worker-controller.inc).
+#
+# The message is handed to Rspamd in the background, so moving many messages to Junk doesn't make the mail app
+# wait for each one (IMAP MOVE waits for this script). With many already waiting, it waits too, to keep it in check.
+case "$1" in spam|ham) ;; *) exit 0 ;; esac
+url="@RSPAMD_URL@/learn$1"
+tmp=$(mktemp /tmp/rspamd-learn.XXXXXX) || exit 0
+cat > "$tmp"
+if [ "$(ls /tmp/rspamd-learn.* 2>/dev/null | wc -l)" -gt 20 ]; then
+  curl -sS -m 60 --data-binary @"$tmp" -o /dev/null "$url"
+  rm -f "$tmp"
+  exit 0
+fi
+setsid sh -c 'curl -sS -m 60 --data-binary @"$1" -o /dev/null "$2"; rm -f "$1"' learn "$tmp" "$url" </dev/null >/dev/null 2>&1 &
+exit 0
