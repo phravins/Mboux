@@ -1,11 +1,13 @@
 # Mboux Mail with its own mail server.
 #
-#   mboux    the web app and API (port 8787; put it behind HTTPS)
+#   caddy    HTTPS for the web app (80, 443), and the TLS certificate for the mail server, from Let's Encrypt
+#   mboux    the web app and API (reached through caddy; 8787 only on this machine)
 #   postfix  SMTP: receives mail on 25, sends for people on 465 and 587
 #   dovecot  IMAP on 993, stores the mailboxes, runs Sieve filters
 #   rspamd   spam filtering, DKIM signing, asks ClamAV about viruses
 #   clamav   virus scanner
 #   redis    Rspamd's statistics
+#   unbound  the server's own DNS resolver, for spam blocklists and SPF/DKIM/DMARC checks
 #
 # Copy .env.example to .env and set at least MAIL_DOMAIN, MAIL_HOSTNAME, PUBLIC_URL and MBOUX_SECRET, then:
 #   docker compose up -d --build
@@ -20,8 +22,35 @@ x-mail: &mail
   MAIL_DNS_CHECKS: ${MAIL_DNS_CHECKS:-yes}
   MBOUX_IP: ${MBOUX_IP:-172.31.25.10}
   DOVECOT_IP: ${DOVECOT_IP:-172.31.25.30}
+  TLS_CHECK_SECONDS: ${TLS_CHECK_SECONDS:-600}
+
+# Containers that look up names on the internet do it through unbound; the other containers' names still resolve.
+x-resolver: &resolver
+  - ${UNBOUND_IP:-172.31.25.53}
 
 services:
+  caddy:
+    build:
+      context: ./mailserver
+      dockerfile: caddy/Dockerfile
+    restart: unless-stopped
+    environment:
+      MAIL_HOSTNAME: ${MAIL_HOSTNAME:-mail.mboux.example}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      ACME_CA: ${ACME_CA:-}
+      ACME_CA_ROOT: ${ACME_CA_ROOT:-}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [mboux]
+    networks:
+      mail:
+        ipv4_address: ${CADDY_IP:-172.31.25.70}
+
   mboux:
     build: .
     restart: unless-stopped
@@ -37,8 +66,11 @@ services:
       MS_CLIENT_ID: ${MS_CLIENT_ID:-}
       MS_CLIENT_SECRET: ${MS_CLIENT_SECRET:-}
       IMAP_DEBUG: ${IMAP_DEBUG:-}
+      # Requests come through caddy, which says who sent them in X-Forwarded-For (used for rate limits).
+      TRUSTED_PROXIES: ${CADDY_IP:-172.31.25.70}
+    # Plain HTTP, for this machine only (an SSH tunnel, or a proxy of your own); everyone else uses caddy's HTTPS.
     ports:
-      - "${MBOUX_HTTP_PORT:-8787}:8787"
+      - "${MBOUX_HTTP_BIND:-127.0.0.1}:${MBOUX_HTTP_PORT:-8787}:8787"
     volumes:
       - mboux-data:/data
       - directory:/var/lib/mboux/directory
@@ -63,7 +95,9 @@ services:
     volumes:
       - directory:/var/lib/mboux/directory:ro
       - tls:/etc/mboux/tls
+      - caddy-data:/etc/mboux/acme:ro
       - postfix-queue:/var/spool/postfix
+    dns: *resolver
     # Postfix starts once Rspamd and Dovecot answer, so the first messages aren't turned away while they load.
     depends_on:
       mboux:
@@ -71,6 +105,8 @@ services:
       dovecot:
         condition: service_healthy
       rspamd:
+        condition: service_healthy
+      unbound:
         condition: service_healthy
     networks:
       mail:
@@ -90,6 +126,7 @@ services:
     volumes:
       - directory:/var/lib/mboux/directory:ro
       - tls:/etc/mboux/tls
+      - caddy-data:/etc/mboux/acme:ro
       - vmail:/var/vmail
     depends_on: [mboux]
     healthcheck:
@@ -110,10 +147,18 @@ services:
       <<: *mail
       RSPAMD_PASSWORD: ${RSPAMD_PASSWORD:-}
       RSPAMD_DNS: ${RSPAMD_DNS:-}
+      UNBOUND_IP: ${UNBOUND_IP:-172.31.25.53}
     volumes:
       - rspamd-data:/var/lib/rspamd
       - dkim:/var/lib/mboux/dkim:ro
-    depends_on: [redis, clamav]
+    dns: *resolver
+    depends_on:
+      redis:
+        condition: service_started
+      clamav:
+        condition: service_started
+      unbound:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/11332"]
       interval: 10s
@@ -132,6 +177,10 @@ services:
       CLAMAV_TEST_SIGNATURES: ${CLAMAV_TEST_SIGNATURES:-}
     volumes:
       - clamav-db:/var/lib/clamav
+    dns: *resolver
+    depends_on:
+      unbound:
+        condition: service_healthy
     # Healthy once the signatures are loaded (the first download can take several minutes).
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3310"]
@@ -152,6 +201,22 @@ services:
       mail:
         ipv4_address: ${REDIS_IP:-172.31.25.60}
 
+  unbound:
+    build:
+      context: ./mailserver
+      dockerfile: unbound/Dockerfile
+    restart: unless-stopped
+    environment:
+      MAIL_SUBNET: ${MAIL_SUBNET:-172.31.25.0/24}
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/53"]
+      interval: 15s
+      start_period: 1m
+      start_interval: 2s
+    networks:
+      mail:
+        ipv4_address: ${UNBOUND_IP:-172.31.25.53}
+
 networks:
   mail:
     ipam:
@@ -163,6 +228,8 @@ volumes:
   directory:
   dkim:
   tls:
+  caddy-data:
+  caddy-config:
   vmail:
   postfix-queue:
   rspamd-data:

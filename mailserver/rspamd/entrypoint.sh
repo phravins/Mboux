@@ -13,9 +13,13 @@ pw="${RSPAMD_PASSWORD:-$(head -c 32 /dev/urandom | base64)}"
 hash=$(rspamadm pw -p "$pw")
 printf 'password = "%s";\nenable_password = "%s";\n' "$hash" "$hash" >> /etc/rspamd/local.d/worker-controller.inc
 unset pw
-# RSPAMD_DNS: the resolver to use, e.g. a local unbound (public resolvers are refused by most blocklists).
-if [ -n "${RSPAMD_DNS:-}" ]; then
-  sed -i "s|^dns {|dns {\n  nameserver = [\"${RSPAMD_DNS}\"];|" /etc/rspamd/local.d/options.inc
+# The resolver for blocklist, SPF, DKIM and DMARC lookups: the stack's own Unbound (UNBOUND_IP), because most
+# blocklists refuse queries that come through public resolvers. RSPAMD_DNS names another; "system" uses the
+# container's own.
+dns="${RSPAMD_DNS:-${UNBOUND_IP:-}}"
+if [ -n "$dns" ] && [ "$dns" != "system" ]; then
+  [[ "$dns" =~ ^[0-9A-Fa-f.:]+$ ]] || { echo "rspamd: RSPAMD_DNS \"$dns\" isn't an address" >&2; exit 1; }
+  sed -i "s|^dns {|dns {\n  nameserver = [\"${dns}\"];|" /etc/rspamd/local.d/options.inc
 fi
 
 install -d -o _rspamd -g _rspamd /run/rspamd /var/lib/rspamd

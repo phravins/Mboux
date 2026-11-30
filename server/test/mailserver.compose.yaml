@@ -1,0 +1,28 @@
+# Test-only additions to compose.yaml, for server/test/mailserver.mjs: Caddy gets its certificates from Pebble
+# (Let's Encrypt's ACME test server) instead of Let's Encrypt, so the whole certificate flow runs offline.
+services:
+  pebble:
+    build: ./server/test/pebble
+    volumes:
+      - pebble-ca:/shared
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/14000"]
+      interval: 5s
+      start_period: 1m
+      start_interval: 1s
+    networks:
+      mail:
+        ipv4_address: ${PEBBLE_IP:-172.31.98.80}
+
+  caddy:
+    environment:
+      ACME_CA: https://pebble:14000/dir
+      ACME_CA_ROOT: /pebble-ca/ca.pem
+    volumes:
+      - pebble-ca:/pebble-ca:ro
+    depends_on:
+      pebble:
+        condition: service_healthy
+
+volumes:
+  pebble-ca:
