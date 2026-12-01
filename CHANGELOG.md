@@ -6,6 +6,8 @@ version may need you to do something when you upgrade (always written below, and
 
 ## Unreleased
 
+## 2.0.0 - 2026-12-01
+
 The first release with Mboux's own mail server, ready to self-host.
 
 ### Added

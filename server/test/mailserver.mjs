@@ -443,6 +443,15 @@ try {
   const r = await inbound({ to: BOB, subject: `While ClamAV is down ${tag}`, text: `unique ${unique()}`, attachments: [{ filename: 'a.pdf', content: Buffer.from(unique().repeat(20)) }] });
   check('while the virus scanner is down, senders are asked to try later', /^451/.test(r), r);
   compose(['start', 'clamav']);
+  // Until ClamAV has loaded its signatures again, mail is (rightly) deferred: wait for it before going on.
+  const clamdAnswers = async () => {
+    try {
+      return /PONG/.test(compose(['exec', '-T', 'clamav', 'bash', '-c', 'exec 3<>/dev/tcp/127.0.0.1/3310 && printf "zPING\\0" >&3 && timeout 5 head -c 4 <&3']));
+    } catch {
+      return false;
+    }
+  };
+  check('ClamAV answers again once it is back', !!(await until(clamdAnswers, 300_000, 2000)));
 
   /* ---------- versions, backups and restoring ---------- */
   const health = await api('GET', '/api/health');
@@ -485,14 +494,32 @@ try {
   const restored = backup('restore', archive, '--yes');
   check('with Mboux stopped, the backup is put back', /Restored data, directory, dkim, vmail/.test(restored), restored);
   compose(['up', '-d', '--no-build']);
-  check('everything starts again', !!(await until(async () => (await api('GET', '/api/health').catch(() => ({}))).data?.ok && (await imapOk(ALICE, PW.alice)), 120_000, 2000)));
+  // Postfix greets with "220" once it's really up (a published port alone may accept and then drop connections).
+  const smtpGreets = (port) =>
+    new Promise((resolve) => {
+      const s = net.connect(Number(port), HOST);
+      const done = (ok) => (s.destroy(), resolve(ok));
+      s.setTimeout(3000, () => done(false));
+      s.once('data', (d) => done(/^220 /.test(d.toString())));
+      s.once('error', () => done(false));
+      s.once('end', () => done(false));
+    });
+  check(
+    'everything starts again',
+    !!(await until(
+      async () => (await api('GET', '/api/health').catch(() => ({}))).data?.ok && (await imapOk(ALICE, PW.alice)) && (await smtpGreets(env.SMTP_PORT)) && (await smtpGreets(env.SUBMISSION_PORT)),
+      180_000,
+      2000,
+    )),
+  );
   check('… the mailbox made after the backup is gone', !cli(['list']).includes(`${newcomer}@${D}`) && cli(['list']).includes(ALICE));
   check('… the deleted message is back', !!(await findIn(ALICE, PW.alice, 'INBOX', searchSubject, 30_000)));
   check('… and mail that came later isn’t there', !(await messages(BOB, PW.bob, 'INBOX')).some((m) => m.subject === later));
   check('… Mboux’s sessions and accounts are as they were', (await api('GET', '/api/accounts', T)).status === 200);
   check('… Dovecot rebuilds the search index (words inside the PDF are found again)', !!(await until(async () => finds(await onServer(inPdf)), 120_000, 2000)));
   const afterRestore = `Sent after the restore ${tag}`;
-  check('… and mail flows: sent over SMTP, signed, delivered', (await submit(ALICE, PW.alice, { from: ALICE, to: BOB, subject: afterRestore, text: 'x' }, env.SUBMISSIONS_PORT)) === 'accepted' && /DKIM-Signature:/i.test((await findIn(BOB, PW.bob, 'INBOX', afterRestore))?.head ?? ''));
+  const sentAfterRestore = await submit(ALICE, PW.alice, { from: ALICE, to: BOB, subject: afterRestore, text: 'x' }, env.SUBMISSIONS_PORT);
+  check('… and mail flows: sent over SMTP, signed, delivered', sentAfterRestore === 'accepted' && /DKIM-Signature:/i.test((await findIn(BOB, PW.bob, 'INBOX', afterRestore))?.head ?? ''), sentAfterRestore);
   cleanBackups();
 } catch (e) {
   console.error(e);
