@@ -468,7 +468,8 @@ try {
   check('restoring is refused while Mboux runs', /Stop Mboux first/.test(backupFails('restore', archive, '--yes')));
 
   // After the backup: a new mailbox, a message deleted, another arriving.
-  cli(['add', 'dave', '--password-stdin'], 'dave-password-1');
+  const newcomer = `newcomer${tag.slice(-6)}`.toLowerCase();
+  cli(['add', newcomer, '--password-stdin'], 'newcomer-password-1');
   await imap(ALICE, PW.alice, async (c) => {
     const lock = await c.getMailboxLock('INBOX');
     try {
@@ -485,7 +486,7 @@ try {
   check('with Mboux stopped, the backup is put back', /Restored data, directory, dkim, vmail/.test(restored), restored);
   compose(['up', '-d', '--no-build']);
   check('everything starts again', !!(await until(async () => (await api('GET', '/api/health').catch(() => ({}))).data?.ok && (await imapOk(ALICE, PW.alice)), 120_000, 2000)));
-  check('… the mailbox made after the backup is gone', !cli(['list']).includes(`dave@${D}`) && cli(['list']).includes(ALICE));
+  check('… the mailbox made after the backup is gone', !cli(['list']).includes(`${newcomer}@${D}`) && cli(['list']).includes(ALICE));
   check('… the deleted message is back', !!(await findIn(ALICE, PW.alice, 'INBOX', searchSubject, 30_000)));
   check('… and mail that came later isn’t there', !(await messages(BOB, PW.bob, 'INBOX')).some((m) => m.subject === later));
   check('… Mboux’s sessions and accounts are as they were', (await api('GET', '/api/accounts', T)).status === 200);
