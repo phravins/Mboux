@@ -443,6 +443,15 @@ try {
   const r = await inbound({ to: BOB, subject: `While ClamAV is down ${tag}`, text: `unique ${unique()}`, attachments: [{ filename: 'a.pdf', content: Buffer.from(unique().repeat(20)) }] });
   check('while the virus scanner is down, senders are asked to try later', /^451/.test(r), r);
   compose(['start', 'clamav']);
+  // Until ClamAV has loaded its signatures again, mail is (rightly) deferred: wait for it before going on.
+  const clamdAnswers = async () => {
+    try {
+      return /PONG/.test(compose(['exec', '-T', 'clamav', 'bash', '-c', 'exec 3<>/dev/tcp/127.0.0.1/3310 && printf "zPING\\0" >&3 && timeout 5 head -c 4 <&3']));
+    } catch {
+      return false;
+    }
+  };
+  check('ClamAV answers again once it is back', !!(await until(clamdAnswers, 300_000, 2000)));
 
   /* ---------- versions, backups and restoring ---------- */
   const health = await api('GET', '/api/health');
