@@ -4,9 +4,13 @@
 import crypto from 'node:crypto';
 import { hosting } from './config';
 import { openDirectory, dnsRecords } from './hosted';
-import { DirectoryError } from './directory';
+import { DirectoryError, DIRECTORY_MIGRATIONS } from './directory';
 import path from 'node:path';
-import { DB } from '../db';
+import { existsSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { DB, MIGRATIONS } from '../db';
+import { MigrationError } from '../migrate';
+import { VERSION } from '../version';
 import { TwoFactor } from '../security/twofactor';
 
 const USAGE = `Mboux Mail server admin
@@ -28,6 +32,7 @@ const USAGE = `Mboux Mail server admin
   reset-2fa <address>                      Turn off two-factor sign-in for whoever signs in with this mailbox
                                            (when they lost both their phone and their recovery codes).
   dns [domain]                             The DNS records to publish (the server's own domains by default).
+  version                                  The version of Mboux, and of its databases.
 `;
 
 function fail(msg: string): never {
@@ -60,7 +65,25 @@ async function main() {
     return (a.includes('@') ? a : `${a}@${cfg.domain}`).toLowerCase();
   };
 
-  const dir = openDirectory(cfg, { quiet: true });
+  if (cmd === 'version') {
+    console.log(`Mboux ${VERSION}`);
+    const dataDir = process.env.DATA_DIR || path.join(__dirname, '../../../../server/data');
+    for (const [name, file] of [['mboux.db', path.join(dataDir, 'mboux.db')], ['directory.db', cfg.directoryFile]] as const) {
+      if (!existsSync(file)) continue;
+      const db = new DatabaseSync(file, { readOnly: true });
+      const v = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+      db.close();
+      console.log(`${name}: database version ${v} (this Mboux upgrades to ${name === 'mboux.db' ? MIGRATIONS.length : DIRECTORY_MIGRATIONS.length})`);
+    }
+    return;
+  }
+  let dir: ReturnType<typeof openDirectory>;
+  try {
+    dir = openDirectory(cfg, { quiet: true });
+  } catch (e) {
+    if (e instanceof MigrationError) fail(e.message);
+    throw e;
+  }
   try {
     switch (cmd) {
       case 'add': {

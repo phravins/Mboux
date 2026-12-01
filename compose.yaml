@@ -8,11 +8,13 @@
 #   clamav   virus scanner
 #   redis    Rspamd's statistics
 #   unbound  the server's own DNS resolver, for spam blocklists and SPF/DKIM/DMARC checks
+#   backup   only when run: docker compose run --rm backup create (see mailserver/README.md#backups)
 #
-# Copy .env.example to .env and set at least MAIL_DOMAIN, MAIL_HOSTNAME, PUBLIC_URL and MBOUX_SECRET, then:
-#   docker compose up -d --build
+# Copy .env.example to .env and set at least MAIL_DOMAIN, MAIL_HOSTNAME, PUBLIC_URL and MBOUX_SECRET, then either
+#   docker compose pull && docker compose up -d     the released images of this version (GitHub Packages), or
+#   docker compose up -d --build                    build them here from this checkout
 #   docker compose exec mboux npm run mail -- add you@your-domain
-# See mailserver/README.md for DNS records, certificates and ports.
+# See mailserver/README.md for DNS records, certificates and ports, and UPGRADING.md to move to a newer version.
 name: mboux
 
 x-mail: &mail
@@ -30,6 +32,7 @@ x-resolver: &resolver
 
 services:
   caddy:
+    image: ${MBOUX_IMAGES:-ghcr.io/phravins}/mboux-caddy:${MBOUX_VERSION:-2.0.0}
     build:
       context: ./mailserver
       dockerfile: caddy/Dockerfile
@@ -52,6 +55,7 @@ services:
         ipv4_address: ${CADDY_IP:-172.31.25.70}
 
   mboux:
+    image: ${MBOUX_IMAGES:-ghcr.io/phravins}/mboux:${MBOUX_VERSION:-2.0.0}
     build: .
     restart: unless-stopped
     environment:
@@ -80,6 +84,7 @@ services:
         ipv4_address: ${MBOUX_IP:-172.31.25.10}
 
   postfix:
+    image: ${MBOUX_IMAGES:-ghcr.io/phravins}/mboux-postfix:${MBOUX_VERSION:-2.0.0}
     build:
       context: ./mailserver
       dockerfile: postfix/Dockerfile
@@ -113,6 +118,7 @@ services:
         ipv4_address: ${POSTFIX_IP:-172.31.25.20}
 
   dovecot:
+    image: ${MBOUX_IMAGES:-ghcr.io/phravins}/mboux-dovecot:${MBOUX_VERSION:-2.0.0}
     build:
       context: ./mailserver
       dockerfile: dovecot/Dockerfile
@@ -139,6 +145,7 @@ services:
         ipv4_address: ${DOVECOT_IP:-172.31.25.30}
 
   rspamd:
+    image: ${MBOUX_IMAGES:-ghcr.io/phravins}/mboux-rspamd:${MBOUX_VERSION:-2.0.0}
     build:
       context: ./mailserver
       dockerfile: rspamd/Dockerfile
@@ -169,6 +176,7 @@ services:
         ipv4_address: ${RSPAMD_IP:-172.31.25.40}
 
   clamav:
+    image: ${MBOUX_IMAGES:-ghcr.io/phravins}/mboux-clamav:${MBOUX_VERSION:-2.0.0}
     build:
       context: ./mailserver
       dockerfile: clamav/Dockerfile
@@ -202,6 +210,7 @@ services:
         ipv4_address: ${REDIS_IP:-172.31.25.60}
 
   unbound:
+    image: ${MBOUX_IMAGES:-ghcr.io/phravins}/mboux-unbound:${MBOUX_VERSION:-2.0.0}
     build:
       context: ./mailserver
       dockerfile: unbound/Dockerfile
@@ -216,6 +225,26 @@ services:
     networks:
       mail:
         ipv4_address: ${UNBOUND_IP:-172.31.25.53}
+
+  # Backups and restores (server/src/admin/backup.ts). Runs only when asked, as root, to read every mailbox:
+  #   docker compose run --rm backup create      while everything runs
+  #   docker compose stop && docker compose run --rm backup restore <file> && docker compose up -d
+  backup:
+    image: ${MBOUX_IMAGES:-ghcr.io/phravins}/mboux:${MBOUX_VERSION:-2.0.0}
+    profiles: [tools]
+    user: root
+    entrypoint: ["node", "--disable-warning=ExperimentalWarning", "server/dist/server/src/admin/backup.js"]
+    command: ["help"]
+    volumes:
+      - mboux-data:/data
+      - directory:/var/lib/mboux/directory
+      - dkim:/var/lib/mboux/dkim
+      - vmail:/var/vmail
+      - redis-data:/redis
+      - ${BACKUP_PATH:-./backups}:/backups
+    networks:
+      mail:
+        ipv4_address: ${BACKUP_IP:-172.31.25.90}
 
 networks:
   mail:
