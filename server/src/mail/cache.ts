@@ -26,6 +26,24 @@ export interface MessageRow {
   automated?: boolean;
 }
 
+export type SearchField = 'all' | 'from' | 'to' | 'subject';
+const COLUMNS: Record<SearchField, string | null> = { all: null, from: 'sender', to: 'recipients', subject: 'subject' };
+
+/* What someone typed, as an FTS5 query. Every word or "quoted phrase" becomes a quoted string, so nothing typed can
+   be read as query syntax (AND, OR, NEAR, *, column names…); each matches as a word prefix, and all must match.
+   Returns null when nothing searchable was typed (only punctuation, say). */
+export function ftsQuery(q: string, field: SearchField = 'all'): string | null {
+  const terms: string[] = [];
+  for (const m of q.matchAll(/"([^"]*)"?|([^\s"]+)/g)) {
+    const t = (m[1] ?? m[2] ?? '').trim();
+    if (/[\p{L}\p{N}]/u.test(t)) terms.push(`"${t}"*`);
+  }
+  if (!terms.length) return null;
+  const expr = terms.join(' ');
+  const col = COLUMNS[field] ?? null;
+  return col ? `{${col}} : (${expr})` : expr;
+}
+
 const toFolder = (r: any): FolderRow => ({
   accountId: r.account_id,
   path: r.path,
@@ -178,14 +196,35 @@ export class MailCache {
     return this.db.all<{ data: string }>('SELECT data FROM messages WHERE account_id = ? ORDER BY date DESC', accountId).map((r) => JSON.parse(r.data));
   }
 
-  search(accountIds: string[], q: string, limit = 200): Message[] {
+  /* Cached messages matching a search, newest first. With the full-text index (db.ts), every word must match the
+     start of a word (so "inv" finds "invoice"), case and accents ignored, and "quoted words" must appear together;
+     the whole body counts once it has been downloaded. Without it, the text is matched anywhere. */
+  search(accountIds: string[], q: string, opts: { field?: SearchField; limit?: number } = {}): Message[] {
+    const { field = 'all', limit = 500 } = opts;
     if (!accountIds.length) return [];
-    const like = `%${q.replace(/[%_\\]/g, (c) => '\\' + c)}%`;
     const marks = accountIds.map(() => '?').join(',');
+    if (this.db.fullText) {
+      const match = ftsQuery(q, field);
+      if (!match) return [];
+      return this.db
+        .all<{ data: string }>(
+          `SELECT m.data FROM message_index JOIN messages m ON m.rowid = message_index.rowid ` +
+            `WHERE message_index MATCH ? AND m.account_id IN (${marks}) ORDER BY m.date DESC LIMIT ?`,
+          match, ...accountIds, limit,
+        )
+        .map((r) => JSON.parse(r.data));
+    }
+    const like = `%${q.trim().replace(/[%_\\]/g, (c) => '\\' + c)}%`;
+    const where = {
+      all: `(m.data LIKE ? ESCAPE '\\' OR b.text LIKE ? ESCAPE '\\')`,
+      from: `json_extract(m.data, '$.from') LIKE ? ESCAPE '\\'`,
+      to: `(json_extract(m.data, '$.to') || json_extract(m.data, '$.cc')) LIKE ? ESCAPE '\\'`,
+      subject: `json_extract(m.data, '$.subject') LIKE ? ESCAPE '\\'`,
+    }[field];
     return this.db
       .all<{ data: string }>(
-        `SELECT m.data FROM messages m LEFT JOIN bodies b ON b.id = m.id WHERE m.account_id IN (${marks}) AND (m.data LIKE ? ESCAPE '\\' OR b.text LIKE ? ESCAPE '\\') ORDER BY m.date DESC LIMIT ?`,
-        ...accountIds, like, like, limit,
+        `SELECT m.data FROM messages m LEFT JOIN bodies b ON b.id = m.id WHERE m.account_id IN (${marks}) AND ${where} ORDER BY m.date DESC LIMIT ?`,
+        ...accountIds, ...(field === 'all' ? [like, like] : [like]), limit,
       )
       .map((r) => JSON.parse(r.data));
   }

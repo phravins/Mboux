@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
+import { pdf, docx } from './documents.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
@@ -406,6 +407,36 @@ try {
   check('revoking an app password signs that app out', (await api('DELETE', `/api/mailserver/app-passwords/${ap.data.id}`, T)).status === 200 && !(await imapOk(ALICE, ap.data.password)));
   check('two-factor sign-in turns off with a recovery code', (await apiPatient('POST', '/api/security/2fa/disable', T, { code: en.data.recoveryCodes[2] })).status === 200);
   check('… and the mailbox password works in mail apps again', await imapOk(ALICE, PW.alice));
+
+  /* ---------- search ---------- */
+  // Words only this message has (letters and digits, under 20 characters).
+  const word = (p) => `${p}${tag.slice(-8)}`.toLowerCase();
+  const inPdf = word('ptero'), inDocx = word('wombat'), deep = word('platy'), searchSubject = `Search test ${tag}`;
+  const arrived = await inbound({
+    to: ALICE,
+    subject: searchSubject,
+    text: `Hello Alice.\n\n${'Lots of text before it. '.repeat(60)}\nAnd far below the preview: ${deep}.`,
+    attachments: [
+      { filename: 'plan.pdf', content: pdf(`Secret ${inPdf} itinerary`), contentType: 'application/pdf' },
+      { filename: 'contract.docx', content: docx(`Binding ${inDocx} clause`), contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+    ],
+  });
+  check('a message with a PDF and a Word document arrives', arrived === 'accepted', arrived);
+  const onServer = (q, field = 'all') => api('GET', `/api/search?server=1&field=${field}&q=${encodeURIComponent(q)}`, T);
+  const inIndex = (q, field = 'all') => api('GET', `/api/search?field=${field}&q=${encodeURIComponent(q)}`, T);
+  const finds = (r) => r.status === 200 && !!r.data.items?.some((m) => m.subject === searchSubject);
+  // A plain IMAP search can't see inside a PDF: finding these words means Dovecot answered from its Xapian index.
+  check('searching the server finds a word inside a PDF attachment', !!(await until(async () => finds(await onServer(inPdf)), 60_000, 1000)));
+  check('… and inside a Word document', finds(await onServer(inDocx)));
+  check('… and from 2 letters of a word on', finds(await onServer(inPdf.slice(3, 5))));
+  check('… "From" searches the sender only', finds(await onServer('carol@outside.example', 'from')) && !finds(await onServer(inPdf, 'from')));
+  check('… "Subject" the subject only', finds(await onServer(`test ${tag}`, 'subject')) && !finds(await onServer(deep, 'subject')));
+  const oneLetter = await onServer('x');
+  check('one letter is too little for the server’s index, and says so', oneLetter.status === 400 && /2 letters/.test(oneLetter.data.error ?? ''), JSON.stringify(oneLetter));
+  check('Dovecot keeps the index with the mailbox', compose(['exec', '-T', 'dovecot', 'sh', '-c', `test -d /var/vmail/${D}/alice/Maildir/xapian-indexes && echo yes`]).trim() === 'yes');
+  check('Mboux’s own index finds a word far below the preview, once the message is downloaded', !!(await until(async () => finds(await inIndex(deep)), 60_000, 1000)));
+  check('… from the start of a word, ignoring case and accents', finds(await inIndex(deep.slice(0, 6).toUpperCase())) && finds(await inIndex('Ålice', 'to')));
+  check('… and by sender', finds(await inIndex('carol', 'from')) && !finds(await inIndex('carol', 'subject')));
 
   /* ---------- ClamAV unavailable: nothing gets in unscanned ---------- */
   compose(['stop', 'clamav']);

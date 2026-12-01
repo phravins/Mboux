@@ -83,7 +83,7 @@ Every screenshot below is the real app, connected to a real IMAP/SMTP server run
 
 ### Requirements
 
-- **Node.js 22.13 or newer.** The server uses the built-in `node:sqlite`, which needs no flag from 22.13. Check with `node -v`.
+- **Node.js 22.13 or newer.** The server uses the built-in `node:sqlite`, which needs no flag from 22.13. Check with `node -v`. Use **22.16 or newer** for fast search: from that version Node's SQLite has full-text search. Older versions search by reading through the cache instead (the Docker image uses 22.23).
 - **npm**, which comes with Node.js.
 - **Docker** (optional). Only needed for the local test mail server and the end-to-end tests.
 
@@ -219,6 +219,7 @@ PORT=8787 PUBLIC_URL=https://mail.example.com MBOUX_SECRET=change-me npm start
 | `SYNC_OTHER` | `200` | The same, for every other folder |
 | `SYNC_PREFETCH` | `100` | Newest INBOX messages downloaded in full on the first sync, so previews show real text |
 | `SYNC_POLL_SECONDS` | `240` | How often folders other than INBOX are checked |
+| `MBOUX_FULLTEXT` | `yes` | `no` turns off the search index and searches by reading through the cache. Only for trouble-shooting |
 | `IMAP_DEBUG` | | Set to `1` to log IMAP traffic to the console. Login secrets are masked, but message contents are logged, so use it only while debugging |
 | `TRUSTED_PROXIES` | | Addresses of proxies in front of Mboux (comma-separated). From those, the client's address is taken from `X-Forwarded-For`, so rate limits see each person. `compose.yaml` sets it to Caddy's |
 | `MAIL_DOMAIN` | | Turns on hosting mail at this domain, with the mail server in `compose.yaml`. Its other settings are in [mailserver/README.md](mailserver/README.md#settings) |
@@ -236,13 +237,17 @@ Node.js server (TypeScript)
    ├─ send/       outbox → SMTP (nodemailer) → copy to Sent
    ├─ mailserver/ hosting mail: the directory Postfix and Dovecot read, Sieve filters, DKIM keys, admin command
    ├─ vault.ts    AES-256-GCM encryption for saved secrets
-   └─ db.ts       SQLite cache (built-in node:sqlite)
+   └─ db.ts       SQLite cache (built-in node:sqlite), with a full-text search index (FTS5)
         │
    Your mail servers: Gmail, Outlook, iCloud, Yahoo, any IMAP/SMTP host,
    or Mboux's own: Postfix + Dovecot + Rspamd + ClamAV (mailserver/)
 ```
 
 The browser never talks to a mail server directly. It sends small actions such as "mark read" or "move to Archive" to the Mboux server, which applies them over IMAP and streams every change back over SSE, so all your open tabs stay in sync.
+
+**Search** works at two levels:
+- **As you type,** the search bar asks the Mboux server's full-text index of everything it has downloaded: subjects, people, whole message bodies and attachment names. It matches the start of words and ignores case and accents.
+- **Search on Server** asks the mail servers themselves, for older mail Mboux hasn't downloaded. Mboux's own mail server answers from Dovecot's search index, which also covers the text inside PDFs and office documents.
 
 ## 🔒 Security
 
@@ -281,7 +286,7 @@ The end-to-end test:
 - [ ] **Stable self-hosted release** with versioned builds and upgrade notes
 - [x] Docker image and `docker compose` setup, with a mail server of its own (Postfix, Dovecot, Rspamd, ClamAV)
 - [x] Server-side rules and vacation responder (Sieve), for mailboxes on Mboux's own server
-- [ ] Full-text search on the server for large mailboxes
+- [x] Full-text search on the server for large mailboxes
 
 ## 🤝 Contributing
 

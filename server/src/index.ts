@@ -8,7 +8,7 @@ import { promises as fsp, createReadStream, statSync } from 'node:fs';
 import { DB } from './db';
 import { initVault, sign, signedOk } from './vault';
 import { Store, summary, type Account } from './store';
-import { MailCache } from './mail/cache';
+import { MailCache, type SearchField } from './mail/cache';
 import { MailService } from './mail/service';
 import { Outbox } from './send/outbox';
 import { listen, broadcast } from './events';
@@ -473,14 +473,22 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     case 'GET /api/search': {
       const userId = requireUser(req, url);
       const q = (url.searchParams.get('q') || '').trim().slice(0, 200);
+      const f = url.searchParams.get('field');
+      const field: SearchField = f === 'from' || f === 'to' || f === 'subject' ? f : 'all';
       if (!q) return send(req, res, 200, { items: [] });
-      const accounts = store.accountsOf(userId);
+      let accounts = store.accountsOf(userId);
       if (url.searchParams.get('server') === '1') {
-        const found = await Promise.all(accounts.map((a) => svc.worker(a.id).searchServer(q).catch(() => [] as string[])));
+        // This server's search index finds words from 2 letters on; a single letter would find nothing there.
+        if ([...q].length < 2) {
+          accounts = accounts.filter((a) => !a.config.hosted);
+          if (!accounts.length) throw new HttpError(400, 'Type at least 2 letters to search the mail server.');
+        }
+        const found = await Promise.all(accounts.map((a) => svc.worker(a.id).searchServer(q, 60, field).catch(() => [] as string[])));
         const items = found.flat().map((id) => cache.message(id)?.message).filter(Boolean);
         return send(req, res, 200, { items });
       }
-      return send(req, res, 200, { items: cache.search(accounts.map((a) => a.id), q) });
+      // The search index of everything Mboux has downloaded (bodies included), for the search bar as you type.
+      return send(req, res, 200, { items: cache.search(accounts.map((a) => a.id), q, { field }) });
     }
 
     case 'POST /api/uploads': {

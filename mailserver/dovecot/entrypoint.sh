@@ -14,4 +14,15 @@ for s in /etc/dovecot/sieve/*.sieve; do sievec "$s"; done
 /usr/local/bin/wait-for-directory.sh
 # Picks up the certificate Caddy obtains, and each renewal, without a restart.
 /usr/local/bin/mboux-tls-watch.sh doveadm reload &
+# Search index files written as root (by a doveadm command run as root) can't be opened by Dovecot's mail processes.
+find /var/vmail/*/*/Maildir/xapian-indexes ! -user vmail -exec chown vmail:vmail {} + 2>/dev/null || true
+# Mail stored before search indexing was set up (or restored from a backup) is indexed in the background. Mailboxes
+# already indexed are checked in a moment and skipped.
+(
+  for _ in $(seq 1 60); do
+    sleep 2
+    doveadm index -A -q '*' >/dev/null 2>&1 && exit 0
+  done
+  echo "Couldn't queue search indexing; mailboxes are indexed when first searched instead." >&2
+) &
 exec dovecot -F
