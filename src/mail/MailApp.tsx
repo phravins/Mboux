@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '../auth/session';
 import { boxName, messagesIn, resetMailData, uid, unreadIn, useMailStore, withDefaults, type Action } from './store';
 import type { AccountSummary, Attachment, BoxId, FlagColor, Folder, MailState, Message, Person, Sort } from './types';
-import { createSync, loadContent, loadMailbox, loadOlder, oauthUrl, reconnectAccount, searchServer } from '../api';
+import { createSync, loadContent, loadMailbox, loadOlder, oauthUrl, reconnectAccount, searchIndex, searchServer } from '../api';
 import SignIn from '../auth/SignIn';
 import Sidebar from './Sidebar';
 import MessageList, { Filter } from './MessageList';
@@ -286,7 +286,28 @@ function MailInner({
   const [settingsOpen, setSettingsOpen] = useState<false | Section>(false);
   const [addingAccount, setAddingAccount] = useState(false);
   // Messages the mail server found for a search (they may not have been in the app before).
-  const [serverResults, setServerResults] = useState<{ q: string; ids: Set<string> } | null>(null);
+  const [serverResults, setServerResults] = useState<{ q: string; field: string; ids: Set<string> } | null>(null);
+  // Messages the server's search index found for what's typed: it also looks through whole downloaded messages
+  // (the list here only has their first lines), ignoring accents. Asked a moment after typing stops.
+  const [indexResults, setIndexResults] = useState<{ key: string; ids: Set<string> } | null>(null);
+  const indexKey = `${search.field}:${search.query.trim().toLowerCase()}`;
+  useEffect(() => {
+    const q = search.query.trim();
+    if (!token || !q) return;
+    let stale = false;
+    const t = setTimeout(() => {
+      searchIndex(token, q, search.field).then(
+        (r) => !stale && setIndexResults({ key: indexKey, ids: new Set(r.items.map((m) => m.id)) }),
+        () => {
+          /* the list still filters what it has */
+        },
+      );
+    }, 250);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
+  }, [token, indexKey]);
   const [fetching, setFetching] = useState<'' | 'older' | 'search'>('');
   setRemoteLogos(state.settings.loadRemote);
 
@@ -398,8 +419,9 @@ function MailInner({
             : search.field === 'subject'
               ? [m.subject]
               : [m.subject, m.body, m.from.name, m.from.email, ...m.to.map((t) => t.name + ' ' + t.email)];
-      const found = serverResults?.q === q ? serverResults.ids : null;
-      list = list.filter((m) => found?.has(m.id) || hay(m).some((s) => s.toLowerCase().includes(q)));
+      const found = serverResults?.q === q && serverResults.field === search.field ? serverResults.ids : null;
+      const indexed = indexResults?.key === `${search.field}:${q}` ? indexResults.ids : null;
+      list = list.filter((m) => found?.has(m.id) || indexed?.has(m.id) || hay(m).some((s) => s.toLowerCase().includes(q)));
     }
     switch (filter) {
       case 'unread':
@@ -441,7 +463,7 @@ function MailInner({
       });
     }
     return list;
-  }, [state, box, query, searchAll, filter, me.email, sort, search, serverResults]);
+  }, [state, box, query, searchAll, filter, me.email, sort, search, serverResults, indexResults]);
 
   const active = state.messages.find((m) => m.id === activeId) ?? null;
 
@@ -1082,9 +1104,9 @@ function MailInner({
     if (!token || !q || fetching) return;
     setFetching('search');
     try {
-      const r = await searchServer(token, query.trim());
+      const r = await searchServer(token, query.trim(), search.field);
       r.items.forEach((m) => local({ type: 'upsert', message: m }));
-      setServerResults({ q, ids: new Set(r.items.map((m) => m.id)) });
+      setServerResults({ q, field: search.field, ids: new Set(r.items.map((m) => m.id)) });
       if (!r.items.length) toast('Nothing more found on the mail server');
     } catch (e) {
       toast((e as Error).message);
@@ -1093,7 +1115,7 @@ function MailInner({
     }
   };
   const listFooter = !token ? undefined : q ? (
-    serverResults?.q === q ? undefined : (
+    serverResults?.q === q && serverResults.field === search.field ? undefined : (
       <div className="list-more">
         <button onClick={() => void searchOnServer()} disabled={!!fetching}>
           {fetching === 'search' ? 'Searching…' : 'Search on Server'}

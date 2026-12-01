@@ -505,3 +505,137 @@ test('custom domains are proved by MX and the claimant’s own TXT token', async
     t.done();
   }
 });
+
+/* ---------- search ---------- */
+test('search: what people type becomes a safe full-text query', async () => {
+  const { ftsQuery } = await load('mail/cache.js');
+  assert.equal(ftsQuery('invoice march'), '"invoice"* "march"*');
+  assert.equal(ftsQuery('"quarterly report" bob'), '"quarterly report"* "bob"*');
+  assert.equal(ftsQuery('zoe@example.org', 'from'), '{sender} : ("zoe@example.org"*)');
+  assert.equal(ftsQuery('alice', 'to'), '{recipients} : ("alice"*)');
+  assert.equal(ftsQuery('Lunch', 'subject'), '{subject} : ("Lunch"*)');
+  // Query syntax typed by someone is just text; punctuation alone is nothing to search for.
+  assert.equal(ftsQuery('a OR b NOT c'), '"a"* "OR"* "b"* "NOT"* "c"*');
+  assert.equal(ftsQuery('"unfinished phrase'), '"unfinished phrase"*');
+  assert.equal(ftsQuery('-- * ( )'), null);
+  assert.equal(ftsQuery('  '), null);
+});
+
+function cacheDb(fullText) {
+  return load('db.js').then(({ DB }) => {
+    const d = mkdtempSync(path.join(tmpdir(), 'mboux-cache-'));
+    const open = (ft = fullText) => new DB(d, { fullText: ft });
+    return { d, open, done: () => rmSync(d, { recursive: true, force: true }) };
+  });
+}
+function seed(db) {
+  db.run("INSERT INTO users (id, name, created) VALUES ('u1', 'Alice', 0)");
+  for (const [id, email] of [['a1', 'alice@example.com'], ['a2', 'alice@work.example']])
+    db.run(
+      "INSERT INTO accounts (id, user_id, email, name, provider, config, secret, status, color, position, created) VALUES (?, 'u1', ?, 'Alice', 'other', '{}', '', 'online', '#000', 0, 0)",
+      id, email,
+    );
+}
+const mail = (id, o) => ({
+  id, folder: 'inbox', from: { name: 'Someone', email: 'someone@example.org' }, to: [{ name: 'Alice', email: 'alice@example.com' }], cc: [],
+  subject: '', body: '', date: 0, read: false, flag: null, ...o,
+});
+
+test('search index: words, people, whole bodies and attachment names, kept up to date', async () => {
+  const { MailCache } = await load('mail/cache.js');
+  const t = await cacheDb(true);
+  const db = t.open();
+  try {
+    assert.equal(db.fullText, true);
+    seed(db);
+    const cache = new MailCache(db);
+    const put = (id, o, account = 'a1', path = 'INBOX') => cache.put({ id, accountId: account, path, uid: Number(id.slice(1)), msgid: null, message: mail(id, o) });
+    put('m1', { subject: 'Quarterly invoice', from: { name: 'Zoë Müller', email: 'zoe@supplier.example' }, body: 'Hello Alice, here is the…', date: 3, attachments: [{ name: 'invoice-march.pdf', size: 1 }] });
+    put('m2', { subject: 'Lunch?', from: { name: 'Bob', email: 'bob@example.org' }, to: [{ name: 'Zoe Smith', email: 'zoe@friends.example' }], body: 'Are you free', date: 2 });
+    put('m3', { subject: 'Holiday', body: 'Short preview', date: 1 }, 'a2', 'Archive');
+    const ids = (q, field, accounts = ['a1', 'a2']) => cache.search(accounts, q, { field }).map((m) => m.id).join(',');
+
+    assert.equal(ids('invo'), 'm1', 'a word is found from its start');
+    assert.equal(ids('voice'), '', '… not from its middle');
+    assert.equal(ids('muller'), 'm1', 'accents and case are ignored');
+    assert.equal(ids('MÜLL'), 'm1');
+    assert.equal(ids('zoe'), 'm1,m2', 'newest first, sender or recipient');
+    assert.equal(ids('zoe', 'from'), 'm1', 'From: only the sender');
+    assert.equal(ids('zoe', 'to'), 'm2', 'To: only the recipients');
+    assert.equal(ids('zoe@friends.example'), 'm2', 'a whole address');
+    assert.equal(ids('march'), 'm1', 'attachment names');
+    assert.equal(ids('invoice', 'subject'), 'm1');
+    assert.equal(ids('lunch zoe'), 'm2', 'every word must match');
+    assert.equal(ids('lunch free'), 'm2', 'in any column (subject and body)');
+    assert.equal(ids('"free are"'), '', 'a quoted phrase keeps its order');
+    assert.equal(ids('"are you"'), 'm2');
+    assert.equal(ids('holiday', 'all', ['a1']), '', 'only the accounts asked for');
+    assert.equal(ids('holiday'), 'm3');
+    assert.equal(ids('a OR b * NEAR('), '', 'query syntax typed in is harmless');
+
+    // The whole body counts once it's downloaded; the list only ever had the first lines.
+    assert.equal(ids('platypus'), '');
+    cache.setBody('m3', 'Short preview, then far below: the platypus pictures.', null);
+    assert.equal(ids('platypus'), 'm3');
+    cache.setBody('m3', 'A new version without it.', null);
+    assert.equal(ids('platypus'), '', 'a body stored again replaces the old one');
+
+    // Changes to a message: its new subject is found, the old one isn't; reading or flagging it changes nothing.
+    cache.patch('m2', { subject: 'Dinner instead' });
+    assert.equal(ids('lunch'), '');
+    assert.equal(ids('dinner'), 'm2');
+    cache.patch('m2', { read: true, flag: 'red' }, { path: 'Archive' });
+    assert.equal(ids('dinner'), 'm2');
+
+    // Gone from the cache, gone from the index: one message, a whole folder, a whole account.
+    cache.remove(['m1']);
+    assert.equal(ids('invoice'), '');
+    cache.clearFolder('a1', 'Archive');
+    assert.equal(ids('dinner'), '');
+    db.run("DELETE FROM accounts WHERE id = 'a2'");
+    assert.equal(ids('holiday'), '');
+    assert.equal(db.get('SELECT count(*) AS n FROM message_index').n, 0, 'nothing is left in the index');
+  } finally {
+    db.close();
+    t.done();
+  }
+});
+
+test('search index: built for mail cached before it existed, and a plain scan when SQLite lacks FTS5', async () => {
+  const { MailCache } = await load('mail/cache.js');
+  const t = await cacheDb(false);
+  let db = t.open();
+  try {
+    // As on Node before 22.16: no index, no triggers, and search still works (any part of a word, as before).
+    assert.equal(db.fullText, false);
+    seed(db);
+    const cache = new MailCache(db);
+    cache.put({ id: 'm1', accountId: 'a1', path: 'INBOX', uid: 1, msgid: null, message: mail('m1', { subject: 'Quarterly invoice', from: { name: 'Zoë', email: 'zoe@supplier.example' }, date: 1 }) });
+    cache.setBody('m1', 'The kangaroo report is attached.', null);
+    const ids = (c, q, field) => c.search(['a1'], q, { field }).map((m) => m.id).join(',');
+    assert.equal(ids(cache, 'voice'), 'm1');
+    assert.equal(ids(cache, 'kangaroo'), 'm1');
+    assert.equal(ids(cache, 'supplier', 'from'), 'm1');
+    assert.equal(ids(cache, 'supplier', 'subject'), '');
+    assert.equal(db.get("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'message_index%'").n, 0);
+    db.close();
+
+    // A newer Node opens the same file: the index is built from what's cached, body included.
+    db = t.open(true);
+    assert.equal(db.fullText, true);
+    const indexed = new MailCache(db);
+    assert.equal(ids(indexed, 'kanga'), 'm1');
+    assert.equal(ids(indexed, 'zoe', 'from'), 'm1');
+    db.close();
+
+    // Opening it again doesn't rebuild it, and the triggers carry on.
+    db = t.open(true);
+    const again = new MailCache(db);
+    again.put({ id: 'm2', accountId: 'a1', path: 'INBOX', uid: 2, msgid: null, message: mail('m2', { subject: 'Platypus sightings', date: 2 }) });
+    assert.equal(ids(again, 'platy'), 'm2');
+    assert.equal(ids(again, 'kangaroo'), 'm1');
+  } finally {
+    db.close();
+    t.done();
+  }
+});

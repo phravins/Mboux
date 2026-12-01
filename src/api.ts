@@ -213,8 +213,13 @@ export const attachmentUrl = (token: string, id: string, part: string, download 
   `/api/attachments/${encodeURIComponent(id)}/${encodeURIComponent(part)}?token=${encodeURIComponent(token)}${download ? '&download=1' : ''}`;
 
 export const loadOlder = (token: string, box: string) => call<{ added: number }>('POST', `/api/folders/${encodeURIComponent(box)}/more`, token, {});
-export const searchServer = (token: string, q: string) =>
-  call<{ items: Message[] }>('GET', `/api/search?server=1&q=${encodeURIComponent(q)}`, token);
+export type SearchField = 'all' | 'from' | 'to' | 'subject';
+/* The mail servers themselves (slower, but reaches mail Mboux hasn't downloaded). */
+export const searchServer = (token: string, q: string, field: SearchField = 'all') =>
+  call<{ items: Message[] }>('GET', `/api/search?server=1&field=${field}&q=${encodeURIComponent(q)}`, token);
+/* Mboux's search index of everything it has downloaded, whole messages included (fast; for typing in the search bar). */
+export const searchIndex = (token: string, q: string, field: SearchField = 'all') =>
+  call<{ items: Message[] }>('GET', `/api/search?field=${field}&q=${encodeURIComponent(q)}`, token);
 
 /* Files are sent as they are (not JSON), up to 25 MB each. */
 export async function uploadFile(token: string, file: File): Promise<{ id: string; name: string; size: number; mime: string }> {

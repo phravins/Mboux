@@ -1,12 +1,12 @@
 # Mboux Mail: the web app and its server.
-FROM node:22.14.0-bookworm-slim AS build
+FROM node:22.23.5-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
 RUN npm run build && npm prune --omit=dev
 
-FROM node:22.14.0-bookworm-slim
+FROM node:22.23.5-bookworm-slim
 ENV NODE_ENV=production DATA_DIR=/data
 WORKDIR /app
 # Group 2525 ("mboux") is shared with the mail containers: they read the mail directory and DKIM keys Mboux writes.

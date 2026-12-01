@@ -1,9 +1,9 @@
 /* One worker per connected account: keeps an IMAP connection open, mirrors the account's folders and
    messages into the cache, tells the app about every change, and carries out the app's changes on the server. */
-import type { FetchMessageObject, ImapFlow, ListResponse, MailboxObject } from 'imapflow';
+import type { FetchMessageObject, ImapFlow, ListResponse, MailboxObject, SearchObject } from 'imapflow';
 import { newId } from '../db';
 import type { Store, Account } from '../store';
-import type { MailCache, FolderRow, MessageRow } from '../mail/cache';
+import type { MailCache, FolderRow, MessageRow, SearchField } from '../mail/cache';
 import { imapClient, credsFor, AuthProblem, explain } from '../accounts/connection';
 import { toMessage, parseSource, snippetOf, colorKeywords, type ParsedBody } from './mime';
 import type { Action } from '../../../src/mail/reducer';
@@ -512,7 +512,11 @@ export class AccountWorker {
   }
 
   /* Searches the whole account on the server, and adds what it finds to the cache. */
-  searchServer(q: string, limit = 60): Promise<string[]> {
+  searchServer(q: string, limit = 60, field: SearchField = 'all'): Promise<string[]> {
+    // The same choice as the app's search bar. A server with a search index (Dovecot here, with Xapian) answers
+    // these from the index; others read through the mail.
+    const criteria: SearchObject =
+      field === 'from' ? { from: q } : field === 'to' ? { or: [{ to: q }, { cc: q }] } : field === 'subject' ? { subject: q } : { text: q };
     return this.run(async (c) => {
       const ids: string[] = [];
       const upserts: Message[] = [];
@@ -521,7 +525,7 @@ export class AccountWorker {
         if (ids.length >= limit) break;
         const lock = await c.getMailboxLock(f.path);
         try {
-          const uids = ((await c.search({ text: q }, { uid: true })) || []).sort((x, y) => y - x).slice(0, limit - ids.length);
+          const uids = ((await c.search(criteria, { uid: true })) || []).sort((x, y) => y - x).slice(0, limit - ids.length);
           const known = this.host.cache.uids(this.accountId, f.path);
           const missing = uids.filter((u) => !known.has(u));
           for (const u of uids) if (known.has(u)) ids.push(known.get(u)!);

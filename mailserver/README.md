@@ -50,6 +50,7 @@ Mboux writes the **directory** (`server/src/mailserver/directory.ts`), a small S
 | **Two-factor sign-in** (Security) | A code from an authenticator app (TOTP, RFC 6238), asked for when signing in to Mboux, plus 10 single-use recovery codes. While it's on, the mailbox password no longer works in other mail apps: they need an app password, so a stolen password alone gets nobody in. |
 | **Blocked senders, Rules, Forwarding, Auto-reply** | One Sieve script per mailbox (`server/src/mailserver/sieve.ts`), uploaded over ManageSieve whenever they change. It runs at delivery, so it works even when nobody has Mboux open. The auto-reply answers each sender at most once every 4 days, and never mailing lists or automatic mail (RFC 5230). |
 | **Move to Junk / Not Junk** | Teaches Rspamd's Bayes filter that a message is spam or not (Dovecot IMAPSieve, `dovecot/sieve/report-*.sieve`). Works the same from phones and other mail apps. |
+| **Search on Server** | Answered from each mailbox's search index (Dovecot's [Xapian](https://github.com/grosjo/fts-xapian) plugin) instead of reading every message, for Mboux and for every other mail app. New mail is indexed as it arrives. Words are found from any 2 letters of them on, ignoring accents. The index also covers the **text inside attachments**: PDFs, Word, Excel and PowerPoint files (old and new formats), OpenDocument and RTF (`dovecot/fts-decode.sh`). Junk and Bin are indexed only if someone searches there. |
 | **Storage** | A per-mailbox limit (`MAIL_QUOTA_MB`), enforced by Dovecot, and checked by Postfix before it accepts mail for a full mailbox. |
 | Spam | Scored by Rspamd: 15 or more is refused, 6 or more goes to **Junk**, 4 or more is greylisted. |
 | Viruses | Refused. If ClamAV can't be reached, senders are asked to try again later: nothing gets in unscanned. |
@@ -185,6 +186,7 @@ Everything the app already uses works the same for hosted mailboxes. These were 
 | `GET /api/health` | Now also has `mail: { domain, relayDomain, hostname, signup }` when hosting is on |
 | `POST /api/signup` `{ email, password, name }` | Creates `email@MAIL_DOMAIN` (when `MAIL_SIGNUP=open`) and signs in, like `/api/connect` |
 | `GET /api/mailserver` | Storage used and allowed, the extra addresses, and the custom domain with its DNS records |
+| `GET /api/search?server=1&q=…&field=all\|from\|to\|subject` | Search on Server: for a mailbox here, answered from Dovecot's index. Needs at least 2 letters (`400` otherwise) |
 | `POST /api/mailserver/password` `{ current, password }` | Changes the mailbox password, and revokes its app passwords (`revokedAppPasswords` says how many) |
 | `POST /api/mailserver/domain/check` | Checks the custom domain's DNS (MX and the `_mboux` TXT record) again now |
 | `POST /api/mailserver/app-passwords` `{ name, mailbox? }` | Makes an app password. The answer is the only time it is shown, with the IMAP and SMTP settings |
@@ -204,9 +206,21 @@ With it on, `POST /api/connect` and `POST /api/signin-code` answer `401 { needCo
 has `code` (`otp` for a sign-in code). After 10 wrong codes in 15 minutes, no code is taken for that account until
 the 15 minutes are up; a sign-in code from Google or Microsoft is dropped after 5 wrong ones.
 
+### Search index
+
+Each mailbox's index is kept next to its mail, in `Maildir/xapian-indexes` in the `vmail` volume, and is usually
+a fraction of the mail's size. Mail that was already stored when you upgrade, or that you restore from a backup,
+is indexed in the background whenever Dovecot starts. To rebuild one mailbox's index from scratch:
+
+```sh
+docker compose exec dovecot doveadm fts rescan -u you@example.com
+docker compose exec dovecot doveadm index -u you@example.com -q '*'
+```
+
 ## Backups
 
-Mail is in the `vmail` volume, and the directory and DKIM keys are in `directory` and `dkim`. Mboux's own data,
+Mail is in the `vmail` volume, and the directory and DKIM keys are in `directory` and `dkim`. The search indexes
+in `vmail` can be left out, and are rebuilt. Mboux's own data,
 including `secret.key` if `MBOUX_SECRET` isn't set, is in `mboux-data`. Back up all four. The certificates (`tls`,
 `caddy-data`) and the others can be recreated.
 
@@ -222,7 +236,8 @@ The end-to-end test signs in and sends through Mboux. It checks DKIM and ARC sig
 Junk, a virus refused, no open relay, aliases, relays and a custom domain (and that an unverified one can't be used),
 every kind of filter, the auto-reply, sender checks, Junk teaching Rspamd, storage, password changes, app passwords
 over IMAP and SMTP (and revoking them), two-factor sign-in (the mailbox password refused in mail apps while it's on,
-codes used once, recovery codes), and that mail is deferred while ClamAV is down. For TLS it runs Pebble, Let's Encrypt's test ACME server, in place of Let's Encrypt:
+codes used once, recovery codes), search (words inside a PDF and a Word attachment, from 2 letters on, by sender
+or subject, and Mboux's own index of downloaded mail), and that mail is deferred while ClamAV is down. For TLS it runs Pebble, Let's Encrypt's test ACME server, in place of Let's Encrypt:
 Caddy gets a certificate from it, Postfix and Dovecot switch to it, and the app is served over HTTPS. It also checks
 that Unbound answers.
 
