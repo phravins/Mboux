@@ -520,6 +520,7 @@ export class AccountWorker {
     return this.run(async (c) => {
       const ids: string[] = [];
       const upserts: Message[] = [];
+      let bodies = 20;
       const folders = this.host.cache.folders(this.accountId).filter((f) => f.special !== 'trash' && f.special !== 'junk');
       for (const f of folders) {
         if (ids.length >= limit) break;
@@ -529,12 +530,18 @@ export class AccountWorker {
           const known = this.host.cache.uids(this.accountId, f.path);
           const missing = uids.filter((u) => !known.has(u));
           for (const u of uids) if (known.has(u)) ids.push(known.get(u)!);
-          if (missing.length)
-            for await (const m of c.fetch(missing, QUERY, { uid: true })) {
-              const row = this.store(f, m, null);
+          if (missing.length) {
+            const got: FetchMessageObject[] = [];
+            for await (const m of c.fetch(missing, QUERY, { uid: true })) got.push(m);
+            for (const m of got) {
+              // Found mail is about to be read, and with its body it is in Mboux's own search index from now on
+              // (the sync never goes back for the body of a message it already has).
+              const body = bodies-- > 0 && (m.size ?? 0) < PREFETCH_MAX_SIZE ? await this.download(c, m.uid) : null;
+              const row = this.store(f, m, body);
               upserts.push(row.message);
               ids.push(row.id);
             }
+          }
         } finally {
           lock.release();
         }
