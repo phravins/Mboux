@@ -639,3 +639,223 @@ test('search index: built for mail cached before it existed, and a plain scan wh
     t.done();
   }
 });
+
+/* ---------- upgrades and backups ---------- */
+test('database upgrades: in order, each all-or-nothing, with a copy saved first; a newer database is refused', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { migrate, MigrationError } = await load('migrate.js');
+  const { readdirSync } = await import('node:fs');
+  const d = mkdtempSync(path.join(tmpdir(), 'mboux-migrate-'));
+  const file = path.join(d, 'test.db');
+  const steps = [
+    { version: 1, name: 'notes', up: (sql) => sql.exec('CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT)') },
+    { version: 2, name: 'a column', up: (sql) => sql.exec("ALTER TABLE notes ADD COLUMN tag TEXT NOT NULL DEFAULT ''") },
+  ];
+  const ver = (sql) => sql.prepare('PRAGMA user_version').get().user_version;
+  try {
+    // A new database: every step, and nothing to back up.
+    let sql = new DatabaseSync(file);
+    migrate(sql, file, steps.slice(0, 1), { quiet: true });
+    assert.equal(ver(sql), 1);
+    sql.prepare("INSERT INTO notes (text) VALUES ('keep me')").run();
+    assert.deepEqual(readdirSync(d).filter((f) => f.endsWith('.bak')), []);
+    // The next version adds a step: a copy is saved first, then it runs.
+    migrate(sql, file, steps, { quiet: true });
+    assert.equal(ver(sql), 2);
+    assert.deepEqual(readdirSync(d).filter((f) => f.endsWith('.bak')), ['test.db.before-v2.bak']);
+    const copy = new DatabaseSync(path.join(d, 'test.db.before-v2.bak'), { readOnly: true });
+    assert.equal(ver(copy), 1, 'the copy is the database as it was');
+    assert.equal(copy.prepare('SELECT text FROM notes').get().text, 'keep me');
+    copy.close();
+    assert.equal(statSync(path.join(d, 'test.db.before-v2.bak')).mode & 0o777, 0o600);
+    // Already up to date: nothing happens.
+    migrate(sql, file, steps, { quiet: true });
+    // A step that fails is undone completely, and says where it stopped.
+    const broken = [...steps, { version: 3, name: 'half done', up: (s) => { s.exec('CREATE TABLE extra (x)'); throw new Error('disk on fire'); } }];
+    assert.throws(() => migrate(sql, file, broken, { quiet: true }), (e) => e instanceof MigrationError && /step 3 \("half done"\): disk on fire/.test(e.message) && /database version 2/.test(e.message));
+    assert.equal(ver(sql), 2);
+    assert.equal(sql.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'extra'").get().n, 0, 'the failed step left nothing behind');
+    // An older Mboux meeting a database a newer one upgraded refuses to touch it.
+    assert.throws(() => migrate(sql, file, steps.slice(0, 1), { quiet: true }), (e) => e instanceof MigrationError && /newer version of Mboux \(database version 2; this version knows up to 1\)/.test(e.message));
+    // Steps must be numbered without gaps.
+    assert.throws(() => migrate(sql, file, [steps[1]], { quiet: true }), /numbered 1, 2, 3/);
+    // Only the two newest copies are kept.
+    const more = [...steps, { version: 3, name: 'x', up: () => {} }, { version: 4, name: 'y', up: () => {} }];
+    migrate(sql, file, more.slice(0, 3), { quiet: true });
+    migrate(sql, file, more, { quiet: true });
+    assert.deepEqual(readdirSync(d).filter((f) => f.endsWith('.bak')).sort(), ['test.db.before-v3.bak', 'test.db.before-v4.bak']);
+    sql.close();
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('database upgrades: Mboux and directory databases from before versioning are taken up to version 1', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { DB, MIGRATIONS } = await load('db.js');
+  const { DIRECTORY_MIGRATIONS } = await load('mailserver/directory.js');
+  const d = mkdtempSync(path.join(tmpdir(), 'mboux-v0-'));
+  try {
+    // A Mboux 2.0 database made before versioning: the tables are there, user_version is 0.
+    const old = new DatabaseSync(path.join(d, 'mboux.db'));
+    old.exec("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL DEFAULT '{}'); INSERT INTO users VALUES ('u1', 'Alice', 0, '{}');");
+    old.close();
+    const db = new DB(d, { quiet: true });
+    assert.equal(db.get('PRAGMA user_version').user_version, MIGRATIONS.length);
+    assert.equal(db.get("SELECT name FROM users WHERE id = 'u1'").name, 'Alice', 'existing rows are kept');
+    assert.ok(db.get("SELECT 1 AS x FROM sqlite_master WHERE name = 'accounts'"), 'missing tables are created');
+    assert.ok(statSync(path.join(d, 'mboux.db.before-v1.bak')).isFile(), 'a copy was saved first');
+    db.close();
+    assert.equal(DIRECTORY_MIGRATIONS[0].version, 1);
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('backups: create, list, verify and restore a whole server, and refuse what they should', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync } = await import('node:fs');
+  const { DB } = await load('db.js');
+  const root = mkdtempSync(path.join(tmpdir(), 'mboux-backup-'));
+  const p = (...x) => path.join(root, ...x);
+  const env = {
+    ...process.env, BACKUP_DIR: p('backups'), DATA_DIR: p('data'), MAIL_DIRECTORY: p('mail', 'directory', 'directory.db'),
+    MAIL_DKIM_DIR: p('mail', 'dkim'), VMAIL_DIR: p('vmail'), REDIS_DIR: p('redis'), BACKUP_STOPPED_CHECK: '',
+  };
+  const run = (...args) => execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', new URL('admin/backup.js', dist).pathname, ...args], { env, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+  const runFails = (...args) => { try { run(...args); return null; } catch (e) { return String(e.stderr); } };
+  try {
+    // A small server: Mboux's database (live, in WAL mode), its key, the directory, DKIM keys, mail with a search
+    // index next to it, and Rspamd's learned data.
+    const db = new DB(p('data'), { quiet: true });
+    db.run("INSERT INTO users (id, name, created) VALUES ('u1', 'Alice', 0)");
+    writeFileSync(p('data', 'secret.key'), 'k'.repeat(64), { mode: 0o600 });
+    mkdirSync(p('data', 'uploads'), { recursive: true });
+    writeFileSync(p('data', 'uploads', 'up1'), 'attachment');
+    const { Directory } = await load('mailserver/directory.js');
+    const dir = new Directory(p('mail', 'directory', 'directory.db'), { quiet: true });
+    dir.ensureDomain('example.com', 'primary');
+    dir.close();
+    mkdirSync(p('mail', 'dkim'), { recursive: true });
+    writeFileSync(p('mail', 'dkim', 'example.com.sig1.key'), 'PRIVATE KEY');
+    const box = p('vmail', 'example.com', 'alice', 'Maildir');
+    mkdirSync(path.join(box, 'cur'), { recursive: true });
+    mkdirSync(path.join(box, 'xapian-indexes', 'db_1'), { recursive: true });
+    writeFileSync(path.join(box, 'cur', '1.mail:2,S'), 'Subject: Hello\r\n\r\nHi Alice');
+    writeFileSync(path.join(box, 'xapian-indexes', 'db_1', 'postlist.glass'), 'index');
+    writeFileSync(p('vmail', 'example.com', 'alice', '.dovecot.sieve'), 'require "fileinto";');
+    mkdirSync(p('redis'), { recursive: true });
+    writeFileSync(p('redis', 'dump.rdb'), 'REDIS0011');
+
+    const out = run('create', '--keep', '3');
+    assert.match(out, /Backed up data, directory, dkim, vmail, redis to mboux-backup-[\d.]+-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\dZ\.tar\.gz/);
+    const name = readdirSync(p('backups')).find((f) => f.endsWith('.tar.gz'));
+    assert.ok(name && !readdirSync(p('backups')).some((f) => f.startsWith('.')), 'no staging folders or partial files are left');
+    assert.equal(statSync(p('backups', name)).mode & 0o777, 0o600, 'only its owner can read it');
+    const members = execFileSync('tar', ['-tzf', p('backups', name)], { encoding: 'utf8' }).split('\n');
+    for (const m of ['manifest.json', 'data/mboux.db', 'data/secret.key', 'data/uploads/up1', 'directory/directory.db', 'dkim/example.com.sig1.key', 'vmail/example.com/alice/Maildir/cur/1.mail:2,S', 'vmail/example.com/alice/.dovecot.sieve', 'redis/dump.rdb'])
+      assert.ok(members.includes(m), `${m} is in the backup`);
+    assert.ok(!members.some((m) => m.includes('xapian-indexes')), 'search indexes are left out');
+    assert.ok(!members.some((m) => /mboux\.db-(wal|shm)/.test(m)), 'a snapshot, not the live files');
+    assert.match(run('list'), new RegExp(`${name.replace(/\./g, '\\.')} .* Mboux [\\d.]+, data, directory, dkim, vmail, redis`));
+    assert.match(run('verify', name), /complete and undamaged/);
+
+    // Things change after the backup…
+    db.run("INSERT INTO users (id, name, created) VALUES ('u2', 'Mallory', 0)");
+    db.close();
+    writeFileSync(path.join(box, 'cur', '1.mail:2,S'), 'tampered');
+    writeFileSync(path.join(box, 'cur', '2.mail:2,'), 'arrived later');
+    writeFileSync(p('data', 'mboux.db-wal'), 'stale');
+    // …a restore needs confirming, and puts everything back as it was.
+    assert.match(runFails('restore', name) ?? '', /--yes/);
+    assert.match(run('restore', name, '--yes'), /Restored data, directory, dkim, vmail, redis/);
+    const back = new DB(p('data'), { quiet: true });
+    assert.deepEqual(back.all('SELECT id FROM users ORDER BY id').map((r) => r.id), ['u1']);
+    back.close();
+    assert.equal(readFileSync(path.join(box, 'cur', '1.mail:2,S'), 'utf8'), 'Subject: Hello\r\n\r\nHi Alice');
+    assert.ok(!existsSync(path.join(box, 'cur', '2.mail:2,')), 'mail is exactly as it was');
+    assert.equal(readFileSync(p('data', 'secret.key'), 'utf8'), 'k'.repeat(64));
+    assert.equal(statSync(p('data', 'secret.key')).mode & 0o777, 0o600, 'modes are kept');
+    assert.ok(!readdirSync(p('backups')).some((f) => f.startsWith('.')), 'the unpacked copy is cleaned up');
+
+    // A damaged file is caught before anything is replaced.
+    const bad = p('backups', 'mboux-backup-broken.tar.gz');
+    const bytes = readFileSync(p('backups', name));
+    bytes[Math.floor(bytes.length / 2)] ^= 0xff;
+    writeFileSync(bad, bytes);
+    assert.ok(runFails('verify', 'mboux-backup-broken.tar.gz'), 'verify fails on a damaged backup');
+    assert.ok(runFails('restore', 'mboux-backup-broken.tar.gz', '--yes'));
+    assert.equal(readFileSync(path.join(box, 'cur', '1.mail:2,S'), 'utf8'), 'Subject: Hello\r\n\r\nHi Alice', 'nothing was touched');
+    rmSync(bad);
+
+    // A backup from a newer Mboux (a database version this one doesn't know) is refused.
+    const newer = p('backups', 'mboux-backup-9.9.9-newer.tar.gz');
+    const t = mkdtempSync(path.join(tmpdir(), 'mboux-newer-'));
+    execFileSync('tar', ['-xzf', p('backups', name), '-C', t]);
+    const man = JSON.parse(readFileSync(path.join(t, 'manifest.json'), 'utf8'));
+    man.mboux = '9.9.9';
+    man.databases['mboux.db'] = 99;
+    writeFileSync(path.join(t, 'manifest.json'), JSON.stringify(man));
+    execFileSync('tar', ['-czf', newer, '-C', t, ...readdirSync(t)]);
+    rmSync(t, { recursive: true, force: true });
+    assert.match(runFails('restore', 'mboux-backup-9.9.9-newer.tar.gz', '--yes') ?? '', /made by Mboux 9\.9\.9.*Restore it with Mboux 9\.9\.9 or later/);
+
+    // With services still answering, a restore refuses.
+    const net = await import('node:net');
+    const srv = net.createServer().listen(0, '127.0.0.1');
+    await new Promise((r) => srv.once('listening', r));
+    env.BACKUP_STOPPED_CHECK = `127.0.0.1:${srv.address().port}`;
+    assert.match(runFails('restore', name, '--yes') ?? '', /Stop Mboux first.*still running: 127\.0\.0\.1/);
+    srv.close();
+    env.BACKUP_STOPPED_CHECK = '';
+
+    // --keep keeps only the newest.
+    rmSync(newer);
+    run('create', '--keep', '1');
+    assert.equal(readdirSync(p('backups')).filter((f) => f.endsWith('.tar.gz')).length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('release: one version everywhere, and the release script moves all of it', async () => {
+  const { readFileSync, writeFileSync, mkdirSync, copyFileSync } = await import('node:fs');
+  const { execFileSync } = await import('node:child_process');
+  const repo = new URL('../../', import.meta.url).pathname;
+  const pkg = JSON.parse(readFileSync(path.join(repo, 'package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(path.join(repo, 'package-lock.json'), 'utf8'));
+  const compose = readFileSync(path.join(repo, 'compose.yaml'), 'utf8');
+  const tags = [...compose.matchAll(/\$\{MBOUX_VERSION:-([^}]+)\}/g)].map((m) => m[1]);
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(lock.version, pkg.version);
+  assert.equal(lock.packages[''].version, pkg.version);
+  assert.equal(tags.length, 8, 'the seven images and the backup service');
+  assert.deepEqual([...new Set(tags)], [pkg.version], 'compose.yaml pulls the images of this version');
+  const { VERSION } = await load('version.js');
+  assert.equal(VERSION, pkg.version, 'the server reports it');
+
+  // The script, on a copy of the files it changes.
+  const d = mkdtempSync(path.join(tmpdir(), 'mboux-release-'));
+  try {
+    mkdirSync(path.join(d, 'scripts'));
+    for (const f of ['package.json', 'package-lock.json', 'compose.yaml', 'CHANGELOG.md', 'scripts/release.mjs']) copyFileSync(path.join(repo, f), path.join(d, f));
+    const release = (v) => execFileSync(process.execPath, [path.join(d, 'scripts/release.mjs'), ...(v ? [v] : [])], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+    const fails = (v) => { try { release(v); return ''; } catch (e) { return String(e.stderr); } };
+    assert.match(fails(''), /Give the new version/);
+    assert.match(fails('2.1'), /Give the new version/);
+    writeFileSync(path.join(d, 'CHANGELOG.md'), '# Changelog\n\n## Unreleased\n\n## 1.0.0 - 2026-01-01\n- x\n');
+    assert.match(fails('9.0.0'), /nothing under "## Unreleased"/);
+    writeFileSync(path.join(d, 'CHANGELOG.md'), '# Changelog\n\n## Unreleased\n- Faster.\n\n## 1.0.0 - 2026-01-01\n- x\n');
+    assert.match(fails('1.0.0'), /already has a section for 1\.0\.0/);
+    assert.match(release('9.1.0'), /→ 9\.1\.0: package\.json, package-lock\.json, compose\.yaml \(8 images\) and CHANGELOG\.md/);
+    const changed = (f) => readFileSync(path.join(d, f), 'utf8');
+    assert.equal(JSON.parse(changed('package.json')).version, '9.1.0');
+    assert.equal(JSON.parse(changed('package-lock.json')).packages[''].version, '9.1.0');
+    assert.deepEqual([...new Set([...changed('compose.yaml').matchAll(/\$\{MBOUX_VERSION:-([^}]+)\}/g)].map((m) => m[1]))], ['9.1.0']);
+    assert.match(changed('CHANGELOG.md'), /^## Unreleased\n\n## 9\.1\.0 - \d{4}-\d\d-\d\d\n- Faster\.\n\n## 1\.0\.0/m);
+    // The Release workflow finds that section by the same heading.
+    assert.ok(changed('CHANGELOG.md').includes('\n## 9.1.0 - '));
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+});

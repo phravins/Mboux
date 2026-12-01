@@ -11,7 +11,9 @@
     "test:unit": "tsc -p server && node --test server/test/unit.mjs",
     "test:server": "node --disable-warning=ExperimentalWarning server/test/smoke.mjs",
     "test:mailserver": "node --disable-warning=ExperimentalWarning server/test/mailserver.mjs",
-    "mail": "node --disable-warning=ExperimentalWarning server/dist/server/src/mailserver/cli.js"
+    "mail": "node --disable-warning=ExperimentalWarning server/dist/server/src/mailserver/cli.js",
+    "backup": "node --disable-warning=ExperimentalWarning server/dist/server/src/admin/backup.js",
+    "release": "node scripts/release.mjs"
   },
   "dependencies": {
     "@fontsource/inter": "^5.0.20",

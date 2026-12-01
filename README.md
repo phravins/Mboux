@@ -186,8 +186,10 @@ Mboux can also host mail itself. [`compose.yaml`](compose.yaml) runs the app tog
 **Caddy** for HTTPS and Let's Encrypt certificates and **Unbound** as the server's own DNS resolver:
 
 ```sh
+git checkout v2.0.0                # a release (see Releases); main is where development happens
 cp .env.example .env               # MAIL_DOMAIN, MAIL_HOSTNAME, PUBLIC_URL, MBOUX_SECRET
-docker compose up -d --build
+docker compose pull                # that release's images (or build them here: docker compose up -d --build)
+docker compose up -d
 docker compose exec mboux npm run mail -- add you@example.com --name "Your Name"
 ```
 
@@ -277,13 +279,24 @@ The end-to-end test:
 - saves drafts, including sending a draft written in another app together with its attachments;
 - restarts the server and checks that the cache and the session survive.
 
+## 📦 Releases and upgrades
+
+Each release is a git tag (`v2.0.0`). Its images, for amd64 and arm64, are on GitHub Packages:
+`ghcr.io/phravins/mboux`, and `mboux-postfix`, `mboux-dovecot`, `mboux-rspamd`, `mboux-clamav`, `mboux-caddy` and
+`mboux-unbound` for the mail server. [CHANGELOG.md](CHANGELOG.md) says what changed in each release.
+[UPGRADING.md](UPGRADING.md) covers how to upgrade, what happens by itself, and how to go back.
+- **Upgrades.** Databases are upgraded when Mboux starts. A copy of each is saved first, and a database from a newer
+  version is never touched.
+- **Backups.** `docker compose run --rm backup create` makes a backup while everything runs.
+  `… restore <file>` puts one back; see [mailserver/README.md](mailserver/README.md#backups).
+
 ## 🗺️ Roadmap
 
 - [x] Real IMAP/SMTP mail for Google, Microsoft, iCloud, Yahoo and any other provider
 - [x] Several accounts with a unified inbox
 - [x] Two-way sync of read state, flags, moves, folders and drafts
 - [x] Outbox with retries, attachments and threading headers
-- [ ] **Stable self-hosted release** with versioned builds and upgrade notes
+- [x] **Stable self-hosted release** with versioned builds and upgrade notes
 - [x] Docker image and `docker compose` setup, with a mail server of its own (Postfix, Dovecot, Rspamd, ClamAV)
 - [x] Server-side rules and vacation responder (Sieve), for mailboxes on Mboux's own server
 - [x] Full-text search on the server for large mailboxes

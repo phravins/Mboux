@@ -4,13 +4,20 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { migrate, type Migration } from './migrate';
 
 export type SQLValue = null | number | bigint | string | Uint8Array;
 
-const SCHEMA = `
+const PRAGMAS = `
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+`;
+
+/* The tables as Mboux 2.0.0 made them: the first upgrade step. Databases from before versioning already have them
+   ("IF NOT EXISTS"). A change to the tables is a new step in MIGRATIONS, never an edit here. */
+const SCHEMA_V1 = `
 
 CREATE TABLE IF NOT EXISTS users (
   id       TEXT PRIMARY KEY,
@@ -112,6 +119,9 @@ CREATE TABLE IF NOT EXISTS replied_to (               -- the vacation responder 
 );
 `;
 
+/* Upgrades of mboux.db, in order (see migrate.ts). */
+export const MIGRATIONS: Migration[] = [{ version: 1, name: 'tables of Mboux 2.0.0', up: (sql) => sql.exec(SCHEMA_V1) }];
+
 /* ---------- the search index ----------
    A full-text index (SQLite FTS5) of every cached message: subject, sender, recipients, the whole body once it has
    been downloaded (the preview until then) and attachment names. Triggers keep it up to date on every change, so no
@@ -159,10 +169,12 @@ export class DB {
   /* Whether the full-text search index is in use (false on Node versions whose SQLite lacks FTS5). */
   readonly fullText: boolean;
 
-  constructor(dir: string, opts: { fullText?: boolean } = {}) {
+  constructor(dir: string, opts: { fullText?: boolean; quiet?: boolean } = {}) {
     mkdirSync(dir, { recursive: true });
-    this.sql = new DatabaseSync(path.join(dir, 'mboux.db'));
-    this.sql.exec(SCHEMA);
+    const file = path.join(dir, 'mboux.db');
+    this.sql = new DatabaseSync(file);
+    this.sql.exec(PRAGMAS);
+    migrate(this.sql, file, MIGRATIONS, { quiet: opts.quiet });
     this.fullText = this.setUpSearch(opts.fullText ?? process.env.MBOUX_FULLTEXT !== 'no');
   }
 

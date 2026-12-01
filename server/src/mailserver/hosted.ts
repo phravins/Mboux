@@ -404,7 +404,7 @@ export class HostedMail {
 
 /* Opens the directory and makes sure the server's own domains, their DKIM keys and role addresses are there. */
 export function openDirectory(cfg: HostingConfig, o: { quiet?: boolean } = {}): Directory {
-  const dir = new Directory(cfg.directoryFile);
+  const dir = new Directory(cfg.directoryFile, { quiet: o.quiet });
   dir.ensureDomain(cfg.domain, 'primary');
   dir.ensureDomain(cfg.relayDomain, 'relay');
   for (const d of [cfg.domain, cfg.relayDomain, ...dir.domains().filter((x) => x.kind === 'custom' && x.active).map((x) => x.name)])

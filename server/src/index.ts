@@ -6,6 +6,8 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { promises as fsp, createReadStream, statSync } from 'node:fs';
 import { DB } from './db';
+import { MigrationError } from './migrate';
+import { VERSION } from './version';
 import { initVault, sign, signedOk } from './vault';
 import { Store, summary, type Account } from './store';
 import { MailCache, type SearchField } from './mail/cache';
@@ -33,7 +35,21 @@ const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'server', 'data');
 const MAX_ACTIONS = 1000;
 const MAX_UPLOAD = 25 * 1024 * 1024;
 
-const db = new DB(DATA_DIR);
+/* A database that can't be upgraded (see migrate.ts) stops the server with the reason, not a stack trace. */
+function openOrExit<T>(open: () => T): T {
+  try {
+    return open();
+  } catch (e) {
+    if (e instanceof MigrationError) {
+      console.error(e.message);
+      process.exit(1);
+    }
+    throw e;
+  }
+}
+
+console.log(`Mboux ${VERSION}`);
+const db = openOrExit(() => new DB(DATA_DIR));
 initVault(DATA_DIR);
 const store = new Store(db);
 const cache = new MailCache(db);
@@ -42,7 +58,7 @@ const outbox = new Outbox(svc, path.join(DATA_DIR, 'uploads'));
 svc.outbox = outbox;
 /* The mail server Mboux runs itself (Postfix, Dovecot, Rspamd, ClamAV), when MAIL_DOMAIN is set. */
 const hostCfg = hosting();
-const hosted = hostCfg ? new HostedMail(hostCfg, store, cache) : null;
+const hosted = hostCfg ? openOrExit(() => new HostedMail(hostCfg, store, cache)) : null;
 svc.hosted = hosted;
 /* Two-factor sign-in (authenticator codes), for every Mboux user who turns it on. */
 const twoFactor = new TwoFactor(db);
@@ -199,6 +215,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       return send(req, res, 200, {
         ok: true,
         name: 'mboux',
+        version: VERSION,
         oauth: { google: oauthConfigured('google'), microsoft: oauthConfigured('microsoft') },
         providers: Object.values(PRESETS).map((p) => ({ id: p.id, label: p.label, auth: p.auth, domains: p.domains, help: p.help })),
         ...(hostCfg ? { mail: { domain: hostCfg.domain, relayDomain: hostCfg.relayDomain, hostname: hostCfg.hostname, signup: hostCfg.signup } } : {}),

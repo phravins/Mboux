@@ -64,10 +64,15 @@ RAM** (ClamAV alone uses around 1.5 GB), and a domain whose DNS you control. Poi
 
 ```sh
 git clone https://github.com/phravins/Mboux.git && cd Mboux
+git checkout v2.0.0               # the release to run (git tag --list 'v*' shows them all)
 cp .env.example .env              # set MAIL_DOMAIN, MAIL_HOSTNAME, PUBLIC_URL (https://…) and MBOUX_SECRET
-docker compose up -d --build
+docker compose pull               # the release's images, from GitHub Packages
+docker compose up -d
 docker compose exec mboux npm run mail -- add you@example.com --name "Your Name"
 ```
+
+To build the images on the server instead of pulling them, use `docker compose up -d --build`. That also works
+for an unreleased checkout. To move to a newer release later, see [UPGRADING.md](../UPGRADING.md).
 
 The last command prints a password. Open `PUBLIC_URL`, choose **Mboux Mail**, and sign in with that address and password.
 Your account page then shows the real storage used, your extra addresses, and a custom domain's DNS records, and you
@@ -148,8 +153,8 @@ docker compose exec mboux npm run mail -- help
 ```
 
 `add`, `passwd`, `list`, `quota`, `disable`/`enable`, `remove`, `postmaster`, `domains`, `domain-remove`, `dns`,
-`app-passwords` (names and dates, never the passwords), `revoke-app-passwords` (for a lost or stolen device) and
-`reset-2fa` (for someone who lost both their phone and their recovery codes).
+`app-passwords` (names and dates, never the passwords), `revoke-app-passwords` (for a lost or stolen device),
+`reset-2fa` (for someone who lost both their phone and their recovery codes) and `version`.
 Passwords are stored as `SHA512-CRYPT` hashes, never in plain text. `MAIL_POSTMASTER` names the mailbox that
 receives `postmaster@`, `abuse@` and the other role addresses. Create that mailbox first.
 
@@ -219,10 +224,41 @@ docker compose exec dovecot doveadm index -u you@example.com -q '*'
 
 ## Backups
 
-Mail is in the `vmail` volume, and the directory and DKIM keys are in `directory` and `dkim`. The search indexes
-in `vmail` can be left out, and are rebuilt. Mboux's own data,
-including `secret.key` if `MBOUX_SECRET` isn't set, is in `mboux-data`. Back up all four. The certificates (`tls`,
-`caddy-data`) and the others can be recreated.
+```sh
+docker compose run --rm backup create             # while everything runs; writes ./backups/mboux-backup-….tar.gz
+docker compose run --rm backup list
+docker compose run --rm backup verify <file>      # complete and undamaged?
+```
+
+A backup is one file, readable only by its owner. It holds:
+- Mboux's database and its `secret.key`, the mail directory, the DKIM keys and uploads waiting to be sent.
+- Every mailbox's mail, folders and filters.
+- What Rspamd has learned about spam.
+
+The databases are copied as consistent snapshots, so nothing needs to stop. The search indexes are left out:
+Dovecot rebuilds them. The certificates are left out too: Caddy gets them again. If you put a certificate of your
+own in the `tls` volume, keep a copy of it. If you set `MBOUX_SECRET`, keep that value with your backups: the
+saved account passwords can't be read without it.
+
+`create --keep 7` deletes all but the seven newest. `BACKUP_PATH` in `.env` chooses the folder. To make one every
+night, add a line like this to the server's crontab:
+
+```cron
+30 3 * * * cd /path/to/Mboux && docker compose run --rm -T backup create --keep 7
+```
+
+Copy them somewhere else too: a backup on the same disk doesn't survive that disk.
+
+**Putting one back** replaces the current data with the backup's, so stop Mboux first (`restore` checks):
+
+```sh
+docker compose stop
+docker compose run --rm backup restore mboux-backup-2.0.0-2026-12-01T03-30-00Z.tar.gz
+docker compose up -d
+```
+
+It checks the whole backup before it changes anything, and asks you to confirm (`--yes` skips the question).
+A backup from an older Mboux is upgraded when Mboux starts. One from a newer Mboux is refused.
 
 ## Testing
 

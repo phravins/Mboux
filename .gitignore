@@ -10,3 +10,7 @@ Thumbs.db
 
 # Mboux server data: mail cache, sessions, encrypted account secrets and secret.key
 server/data/
+
+# Backups made by "docker compose run --rm backup create" (BACKUP_PATH)
+backups/
+server/test/.backups/

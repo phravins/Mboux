@@ -10,10 +10,16 @@ import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { hashPassword, verifyPassword } from './crypt';
+import { migrate, type Migration } from '../migrate';
 
-const SCHEMA = `
+const PRAGMAS = `
 PRAGMA journal_mode = DELETE;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+`;
+
+/* The tables as Mboux 2.0.0 made them: upgrade step 1 (see MIGRATIONS). A change is a new step, not an edit here. */
+const SCHEMA_V1 = `
 
 CREATE TABLE IF NOT EXISTS domains (
   name     TEXT PRIMARY KEY COLLATE NOCASE,
@@ -143,38 +149,41 @@ export function splitAddress(address: string): { local: string; domain: string }
 
 export class DirectoryError extends Error {}
 
+/* Upgrades of the directory, in order (see migrate.ts). Step 1 also brings directories made before versioning up
+   to date: they may lack the two-factor column, and kept unproved custom domains as inactive rows in "domains",
+   which are claims now. */
+export const DIRECTORY_MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    name: 'tables of Mboux 2.0.0',
+    up(sql) {
+      sql.exec(SCHEMA_V1);
+      const cols = (sql.prepare('PRAGMA table_info(mailboxes)').all() as { name: string }[]).map((c) => c.name);
+      if (!cols.includes('mfa')) sql.exec('ALTER TABLE mailboxes ADD COLUMN mfa INTEGER NOT NULL DEFAULT 0');
+      const pending = sql
+        .prepare("SELECT name, owner, token, created FROM domains WHERE kind = 'custom' AND active = 0")
+        .all() as { name: string; owner: string; token: string | null; created: number }[];
+      for (const d of pending) {
+        sql
+          .prepare('INSERT OR IGNORE INTO domain_claims (name, owner, token, created) VALUES (?, ?, ?, ?)')
+          .run(d.name, d.owner, d.token || crypto.randomBytes(12).toString('hex'), d.created);
+        sql.prepare('DELETE FROM domains WHERE name = ?').run(d.name);
+      }
+    },
+  },
+];
+
 export class Directory {
   readonly sql: DatabaseSync;
 
-  constructor(readonly file: string) {
+  constructor(readonly file: string, opts: { quiet?: boolean } = {}) {
     mkdirSync(path.dirname(file), { recursive: true });
     const fresh = !existsSync(file);
     this.sql = new DatabaseSync(file);
-    this.sql.exec('PRAGMA busy_timeout = 5000;');
-    this.sql.exec(SCHEMA);
-    this.upgrade();
+    this.sql.exec(PRAGMAS);
+    migrate(this.sql, file, DIRECTORY_MIGRATIONS, { quiet: opts.quiet });
     // Readable by the group the mail servers run in, and nobody else: it holds password hashes.
     if (fresh) chmodSync(file, 0o640);
-  }
-
-  /* Brings a directory made by an earlier version up to date. */
-  private upgrade() {
-    const cols = this.all<{ name: string }>('PRAGMA table_info(mailboxes)').map((c) => c.name);
-    if (!cols.includes('mfa')) this.sql.exec('ALTER TABLE mailboxes ADD COLUMN mfa INTEGER NOT NULL DEFAULT 0');
-    // Unproved custom domains used to be rows in "domains"; they are claims now.
-    const pending = this.all<{ name: string; owner: string; token: string | null; created: number }>(
-      "SELECT name, owner, token, created FROM domains WHERE kind = 'custom' AND active = 0",
-    );
-    if (pending.length)
-      this.tx(() => {
-        for (const d of pending) {
-          this.run(
-            'INSERT OR IGNORE INTO domain_claims (name, owner, token, created) VALUES (?, ?, ?, ?)',
-            d.name, d.owner, d.token || crypto.randomBytes(12).toString('hex'), d.created,
-          );
-          this.run('DELETE FROM domains WHERE name = ?', d.name);
-        }
-      });
   }
 
   private get<T>(q: string, ...args: (string | number | null)[]): T | undefined {

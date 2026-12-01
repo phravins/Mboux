@@ -133,6 +133,10 @@ Mboux/
 - **Secrets stay on the server.** Passwords, refresh tokens and access tokens must never be sent to the browser or written to logs.
 - **The mail server is the source of truth.** If an IMAP command fails, broadcast a corrective action so the UI goes back to what the server really holds.
 - **Be kind to providers.** Don't add tight polling loops. Use IDLE where possible and back off on errors.
+- **Database changes are new upgrade steps.** To change a table in `mboux.db` or the mail directory, add the next
+  step to `MIGRATIONS` in `server/src/db.ts` (or `DIRECTORY_MIGRATIONS` in `server/src/mailserver/directory.ts`).
+  Never edit a released step: servers that already ran it won't run it again. Each step runs once, in a
+  transaction (see `server/src/migrate.ts`).
 
 ## 🧪 Tests
 
@@ -157,6 +161,7 @@ When you fix a bug, please add a test that would have caught it. Parsing and map
 - For UI changes, include a screenshot or a short screen recording (light and dark if the change affects both).
 - Make sure `npm run build` and the tests pass.
 - Link the issue it fixes, for example `Fixes #42`.
+- Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) for anything people running Mboux would notice. It becomes the next release's notes.
 
 Commit messages should be short and in the imperative mood: *"Add Load More to search results"*, not *"Added…"*. Explain the reason in the body if it isn't obvious.
 

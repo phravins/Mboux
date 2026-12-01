@@ -443,6 +443,56 @@ try {
   const r = await inbound({ to: BOB, subject: `While ClamAV is down ${tag}`, text: `unique ${unique()}`, attachments: [{ filename: 'a.pdf', content: Buffer.from(unique().repeat(20)) }] });
   check('while the virus scanner is down, senders are asked to try later', /^451/.test(r), r);
   compose(['start', 'clamav']);
+
+  /* ---------- versions, backups and restoring ---------- */
+  const health = await api('GET', '/api/health');
+  check('the server says which version it is', /^\d+\.\d+\.\d+$/.test(health.data.version ?? ''), JSON.stringify(health.data.version));
+  check('… and so does the admin command, with each database’s version', new RegExp(`Mboux ${health.data.version}[\\s\\S]*mboux\\.db: database version 1[\\s\\S]*directory\\.db: database version 1`).test(cli(['version'])));
+  // The backup container writes as root into a folder of this checkout; it also cleans up after itself.
+  const backup = (...args) => compose(['run', '--rm', '-T', 'backup', ...args]);
+  const backupFails = (...args) => {
+    try {
+      backup(...args);
+      return '';
+    } catch (e) {
+      return String(e.stderr || e.message);
+    }
+  };
+  const cleanBackups = () => compose(['run', '--rm', '-T', '--entrypoint', 'sh', 'backup', '-c', 'rm -rf /backups/* /backups/.[!.]*']);
+  cleanBackups();
+  const made = backup('create');
+  const [, parts, archive] = made.match(/Backed up (.+) to (mboux-backup-\S+\.tar\.gz)/) ?? [];
+  check('a backup is made while everything runs', !!archive && ['data', 'directory', 'dkim', 'vmail'].every((p) => parts.includes(p)), made);
+  check('… it is complete and undamaged', /complete and undamaged/.test(backup('verify', archive)));
+  check('… and listed', backup('list').includes(archive));
+  check('restoring is refused while Mboux runs', /Stop Mboux first/.test(backupFails('restore', archive, '--yes')));
+
+  // After the backup: a new mailbox, a message deleted, another arriving.
+  cli(['add', 'dave', '--password-stdin'], 'dave-password-1');
+  await imap(ALICE, PW.alice, async (c) => {
+    const lock = await c.getMailboxLock('INBOX');
+    try {
+      await c.messageDelete({ subject: searchSubject });
+    } finally {
+      lock.release();
+    }
+  });
+  const later = `After the backup ${tag}`;
+  check('(mail arriving after the backup)', (await inbound({ to: BOB, subject: later, text: 'x' })) === 'accepted' && !!(await findIn(BOB, PW.bob, 'INBOX', later)));
+
+  compose(['stop', 'mboux', 'postfix', 'dovecot', 'redis']);
+  const restored = backup('restore', archive, '--yes');
+  check('with Mboux stopped, the backup is put back', /Restored data, directory, dkim, vmail/.test(restored), restored);
+  compose(['up', '-d', '--no-build']);
+  check('everything starts again', !!(await until(async () => (await api('GET', '/api/health').catch(() => ({}))).data?.ok && (await imapOk(ALICE, PW.alice)), 120_000, 2000)));
+  check('… the mailbox made after the backup is gone', !cli(['list']).includes(`dave@${D}`) && cli(['list']).includes(ALICE));
+  check('… the deleted message is back', !!(await findIn(ALICE, PW.alice, 'INBOX', searchSubject, 30_000)));
+  check('… and mail that came later isn’t there', !(await messages(BOB, PW.bob, 'INBOX')).some((m) => m.subject === later));
+  check('… Mboux’s sessions and accounts are as they were', (await api('GET', '/api/accounts', T)).status === 200);
+  check('… Dovecot rebuilds the search index (words inside the PDF are found again)', !!(await until(async () => finds(await onServer(inPdf)), 120_000, 2000)));
+  const afterRestore = `Sent after the restore ${tag}`;
+  check('… and mail flows: sent over SMTP, signed, delivered', (await submit(ALICE, PW.alice, { from: ALICE, to: BOB, subject: afterRestore, text: 'x' }, env.SUBMISSIONS_PORT)) === 'accepted' && /DKIM-Signature:/i.test((await findIn(BOB, PW.bob, 'INBOX', afterRestore))?.head ?? ''));
+  cleanBackups();
 } catch (e) {
   console.error(e);
   failed++;
